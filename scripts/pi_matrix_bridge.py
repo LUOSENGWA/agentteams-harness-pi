@@ -1229,6 +1229,11 @@ def main() -> int:
                 recovery.request("POST", "runtime/matrix", start, create=True)
         except Exception as error:
             print(f"[agentteams-pi-worker] runtime start registration failed: {type(error).__name__}: {error}", flush=True)
+        try:
+            from worker_handoff import recovery_scanned
+            recovery_scanned()
+        except Exception as error:
+            print(f"[agentteams-pi-worker] handoff readiness marker failed: {type(error).__name__}: {error}", flush=True)
         subprocess.run(["agt", "worker", "report-ready", "--name",
                         os.getenv("AGENTTEAMS_WORKER_CR_NAME", worker_name)], check=True)
 
