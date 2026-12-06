@@ -1213,6 +1213,22 @@ def main() -> int:
     print(f"[agentteams-pi-worker] ready worker={worker_name} rooms={len(room_types)} model={model_id}", flush=True)
     trace_event("runtime.ready", evidence="matrix_sync")
     if os.getenv("AGENTTEAMS_CONTROLLER_URL"):
+        # Register this native start so a pending handoff can move from
+        # creating to recovering. The shared WorkerMatrix helper refuses a
+        # start while the snapshot still names the source Harness, which is
+        # exactly the handoff window; report the start directly instead.
+        try:
+            from task_recovery import Recovery
+            recovery = Recovery()
+            snapshot, etag = recovery.request("GET", "runtime/matrix", response_etag=True)
+            start = {"action": "start", "instance_id": snapshot["instance_id"],
+                     "process_id": recovery.process}
+            if etag:
+                recovery.request("POST", "runtime/matrix", start, etag)
+            else:
+                recovery.request("POST", "runtime/matrix", start, create=True)
+        except Exception as error:
+            print(f"[agentteams-pi-worker] runtime start registration failed: {type(error).__name__}: {error}", flush=True)
         subprocess.run(["agt", "worker", "report-ready", "--name",
                         os.getenv("AGENTTEAMS_WORKER_CR_NAME", worker_name)], check=True)
 
