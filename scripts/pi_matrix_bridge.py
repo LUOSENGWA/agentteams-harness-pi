@@ -1033,6 +1033,13 @@ class PiWorkerBridge:
                     print("[agentteams-pi-worker] runtime config refreshed", flush=True)
                 payload = initial if initial is not None else self.client.sync(since, 30_000)
                 initial = None
+                # Task rooms are created after runtime projection, so the
+                # projected personal/team room list cannot name them. Treat
+                # every other joined room as a dispatch surface; agent
+                # messages there still need an explicit mention, which keeps
+                # unrelated room chatter out of the worker loop.
+                for room_id in (payload.get("rooms", {}).get("join") or {}):
+                    self.room_types.setdefault(room_id, "team")
                 self.client.fill_timeline_gaps(payload, since, self.room_types)
                 events = matrix_events(payload, self.room_types, self.own_user_id, self.agent_user_ids)
                 batch_complete = True
