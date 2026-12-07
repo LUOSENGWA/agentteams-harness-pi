@@ -13,9 +13,9 @@ BUILD_ARGS = --build-context agentteams=$(AT_SOURCE) --build-context shared=$(SH
 
 test:
 	bash -n scripts/pi-worker-entrypoint.sh
-	python3 -m py_compile health_adapter.py scripts/pi_matrix_bridge.py scripts/pi_rpc_client.py scripts/bridge_state.py scripts/matrix_channel.py scripts/runtime_env.py tests/fake_pi.py tests/test_pi_rpc_client.py tests/test_pi_process_pool.py tests/pi_smoke_support.py tests/test_pi_rpc_smoke.py tests/test_pi_session_recovery_smoke.py tests/test_pi_half_line_smoke.py tests/test_package_management.py
+	python3 -m py_compile health_adapter.py scripts/pi_matrix_bridge.py scripts/pi_rpc_client.py scripts/bridge_state.py scripts/matrix_channel.py scripts/runtime_env.py tests/fake_pi.py tests/test_pi_rpc_client.py tests/test_pi_process_pool.py tests/test_pi_native_source.py tests/pi_smoke_support.py tests/test_pi_rpc_smoke.py tests/test_pi_session_recovery_smoke.py tests/test_pi_half_line_smoke.py tests/test_package_management.py
 	node --check plugins/teamharness/adapters/pi/extension.js
-	node --test tests/pi_extension_receipts_test.mjs
+	node --test tests/pi_extension_receipts_test.mjs tests/pi_extension_native_source_test.mjs
 	python3 -m unittest discover -s tests -p "test_*.py"
 
 build:

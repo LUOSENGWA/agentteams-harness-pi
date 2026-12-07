@@ -40,14 +40,16 @@ contract, §4 entrypoint, §6 extension mapping, §7 health, §8 baked-in manife
 | `harness-health` wrapper | — generated inside the Dockerfile (`RUN printf`), not a repo file |
 | `scripts/pi-worker-entrypoint.sh` | 15-step worker entrypoint (design §4) |
 | `scripts/runtime_env.py` | Repo-local runtime-env helpers (DSH Dockerfile line-69 precedent; not in `shared/lib` at AT_REF) |
-| `scripts/pi_matrix_bridge.py` | Matrix bridge: legacy DSH-shaped loop + per-room Pi RPC process pool + turn lifecycle + session mirror uplink + receipt marker handoff (design §5, W4; §6 row 5, W5) |
+| `scripts/pi_matrix_bridge.py` | Matrix bridge: legacy DSH-shaped loop + per-room Pi RPC process pool + turn lifecycle + session mirror uplink + receipt marker handoff + per-turn native-source publication for Task create (design §5, W4; §6 row 5, W5; 2026-12-07 Pi Leader fix) |
 | `scripts/pi_rpc_client.py` | Pi RPC protocol primitives: `PiRpcProcess` (correlated command I/O, event subscribers, `wait_settled`, ordered close), `sanitize_session_id`, half-line mirror truncation (design §5.3) |
 | `scripts/bridge_state.py` | Durable Matrix cursor / event dedup (structural copy of harness-deepseek, design §5.4) |
 | `scripts/matrix_channel.py` | Matrix transport + event parsing (structural copy of harness-deepseek, `pi-` transaction prefix, design §5.4) |
 | `plugins/teamharness/adapters/pi/` | Pi extension package (`package.json` + `extension.js` + README) — baked into `/opt/agentteams/pi-template/extensions/teamharness-pi/` at build time |
 | `tests/test_health_adapter.py` | Health adapter contract tests (consumed by the health-contract CI job) |
 | `tests/fake_pi.py` + `tests/test_pi_rpc_client.py` | Mock-JSONL Pi RPC protocol suite (design §9.1.1 subset; run by `make test`) |
+| `tests/test_pi_native_source.py` | Native-source publication tests: atomic per-turn file write, malformed identity fail-closed, write-before-prompt ordering, reused-process replacement, handled-disposition retraction (2026-12-07 Pi Leader fix) |
 | `tests/pi_extension_receipts_test.mjs` | Extension receipt-marker behavioral test (node:test, design §6 row 5; run by `make test`) |
+| `tests/pi_extension_native_source_test.mjs` | Extension native-source binding tests: create gets the current Human turn's origin, model-supplied private fields are dropped, non-create stays unbound, stale/malformed sources fail closed (2026-12-07 Pi Leader fix) |
 | `tests/pi_smoke_support.py` | W7 smoke helpers (mock SSE gateway, models.json writer, pi binary discovery, session-dir encoding) |
 | `tests/test_pi_rpc_smoke.py` | W7 smoke item 1: real-pi RPC full-turn against the mock gateway (design §9.1.3) |
 | `tests/test_pi_session_recovery_smoke.py` | W7 smoke item 2: pre-seeded session resume by id + entry visibility (design §9.1.3) |
@@ -79,6 +81,37 @@ Multi-arch build requires the BuildKit build contexts exposed by the Makefile
   projected into `$PI_CODING_AGENT_DIR/models.json` with the fixed
   `agentteams-gateway` provider and `$ENV` references resolved at request time
   (F6; design §4.1).
+
+## Native source binding for Task create (Pi Leader fix, 2026-12-07)
+
+The TeamHarness MCP server binds Task creation to the original Human Matrix
+turn (`_nativeSource` = eventId/roomId/userId -> `agt task create` env). Pi has
+no native in-process Task bridge (QwenPaw injects the source in its adapter
+`on_acting` hook), and the Pi worker reuses long-lived per-room RPC processes:
+a per-turn environment injection from the bridge would be frozen at process
+spawn and stale on reused sessions, and the stdio MCP server is a child of
+that process. The v1 mechanism is therefore a per-turn trusted file plus the
+in-process `tool_call` hook:
+
+1. `execute_turn` atomically writes `$TEAMHARNESS_WORKSPACE/.agentteams/pi-native-source.json`
+   (`room_id`, `event_id`, `sender`) immediately **before** `prompt`. Matrix
+   events are processed sequentially, so exactly one current turn exists per
+   worker; every turn replaces the file, so a reused/resumed process cannot
+   replay a stale origin. A handled/no-run prompt retracts it.
+2. At `before_agent_start` the extension reads the file into an in-process
+   current-turn value (missing/malformed identity clears it).
+3. The `tool_call` hook deletes any model-supplied `_nativeSource`/`_nativeRunId`
+   and, for `mcp__teamharness__task` `action=create`, injects the trusted
+   value. Pi validates tool arguments before the hook and executes the
+   hook-mutated object without revalidation, so the private field never
+   appears in the model-facing schema and the model cannot choose the origin.
+
+Residual boundary: the file lives in the agent-writable workspace. A model
+that deliberately overwrites it via the `bash` tool could attempt to forge an
+origin; the Controller still verifies the origin event, and the same
+model-can-run-commands boundary already applies to the QwenPaw shell path
+(`creation_command_input` binding) — the file is not a new privilege, but it is
+not model-proof. Bash tool-call interception is v2 scope (G6).
 
 ## Known skeleton limitations
 

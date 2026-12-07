@@ -18,6 +18,7 @@ entrypoint step 10). The manifest key is `"pi": { "extensions": ["./extension.js
 | team/role/room context into the system prompt ("extension append > default") | `pi.on("before_agent_start")` appends to `event.systemPromptOptions.appendSystemPrompt` (idempotent against double-append) | system-prompt.ts; types.ts:963-966 |
 | receipts / task handoff markers | `before_agent_start` consumes the bridge's marker files (`$TEAMHARNESS_WORKSPACE/.agentteams/pi-receipt-pending/*.json`, one per Matrix event) and commits each as `pi.appendEntry("teamharness_receipt", {room_id, event_id})` — a custom session entry, not sent to the LLM; malformed identities are dropped. The serve-side `scan_inputs` pi branch reads the entries back into Matrix receipts (design §6 row 5, W5) | types.ts:1804; session-manager.ts:128-132 |
 | MCP server mount | `pi.registerMcpServer("teamharness", {type: "stdio", command: TEAMHARNESS_PYTHON, args: [${AGENTTEAMS_PLUGIN_DIR}/mcp/server.py], env})` at factory start, `AGENTTEAMS_*`/`TEAMHARNESS_*` env passthrough; tools surface as `mcp__teamharness__<tool>` | types.ts:1951; packages/mcp/src/config-schema.ts, naming.ts:23 |
+| native source binding (Task create; 2026-12-07 Pi Leader fix) | `before_agent_start` reads `$TEAMHARNESS_WORKSPACE/.agentteams/pi-native-source.json` (bridge-written before every prompt, atomically replaced) into an in-process current-turn value; the `tool_call` hook drops model-supplied `_nativeSource`/`_nativeRunId` and injects `{eventId, roomId, userId}` into `mcp__teamharness__task` action=create. Missing/malformed identity stays unbound (fail closed). This is the QwenPaw `on_acting` equivalent for a runtime without an in-process Task bridge; per-turn process env would be stale because the per-room Pi RPC process and its stdio MCP server are long-lived | `ToolCallEventResult` doc: "to modify arguments, mutate `event.input` in place"; packages/agent/src/agent-loop.ts `prepareToolCall` -> `executePreparedToolCall` (validated pre-hook, mutated args executed) |
 | tool gating (design §11 D7, v1 minimal = workspace write boundary) | `pi.on("tool_call")` blocks `write`/`edit` whose `path` resolves outside `$TEAMHARNESS_WORKSPACE` | `ToolCallEventResult {block, reason}`, types.ts:1483 |
 
 ## Design text vs actual API (noted in comments)
@@ -51,9 +52,13 @@ entrypoint step 10). The manifest key is `"pi": { "extensions": ["./extension.js
 node --check extension.js   # ESM syntax gate used by the Dockerfile
 ```
 
-Behavioral tests (`tests/pi_extension_receipts_test.mjs`, run by the repo
-`make test`): import the factory with a fake `pi` object, write marker
+Behavioral tests (`tests/pi_extension_receipts_test.mjs` and
+`tests/pi_extension_native_source_test.mjs`, run by the repo `make test`):
+import the factory with a fake `pi` object, write marker/source
 files into a temporary workspace, fire `before_agent_start`, and assert the
 custom-entry commit / malformed drop / no-pending no-op; a second case
 re-fires `session_start` + `before_agent_start` with a runtime.yaml to assert
-the team-context prompt injection.
+the team-context prompt injection. The native-source cases assert that create
+gets the current turn's origin, model-forged private fields are dropped,
+non-create calls never carry a binding, a missing/malformed file fails closed,
+and a reused process sees each turn's source replace the previous one.

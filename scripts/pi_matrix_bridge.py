@@ -902,6 +902,33 @@ def write_receipt_pending(workspace: Path, room_id: str, event_id: str) -> Path:
     return target
 
 
+def write_native_source(workspace: Path, room_id: str, event_id: str, sender: str) -> Path | None:
+    """Publish the current turn's trusted Matrix origin for the Pi extension.
+
+    The Pi extension cannot see Matrix event identity, and the per-room Pi RPC
+    process (and the TeamHarness stdio MCP server it mounts) is long-lived, so
+    process environment captured at spawn would be stale for reused sessions.
+    The bridge therefore persists the exact event identity immediately before
+    each prompt; the in-process extension reads it at turn start and binds it
+    to Task creation from the tool-call hook (the QwenPaw on_acting equivalent
+    for a runtime that has no native in-process Task bridge).
+
+    The file is deterministic (one current turn per worker: the bridge
+    processes Matrix events sequentially) and atomically replaced, so a
+    reused Pi process can never observe a previous turn's source. Identity is
+    validated here so a malformed event yields no binding (fail closed).
+    """
+    if not (room_id.startswith("!") and event_id.startswith("$") and sender.startswith("@")):
+        return None
+    state_dir = workspace / ".agentteams"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    target = state_dir / "pi-native-source.json"
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"room_id": room_id, "event_id": event_id, "sender": sender}))
+    os.replace(tmp, target)
+    return target
+
+
 def execute_turn(
     pool: PiProcessPool,
     client: MatrixClient,
@@ -911,6 +938,11 @@ def execute_turn(
     attachment_max_bytes: int,
 ) -> str:
     """Run one Matrix task through the room's Pi process (design section 5.2).
+
+    Publishes the turn's Matrix origin (room/event/sender) to the extension
+    before prompting, so a Pi Leader can create a Task from the Human turn even
+    though its MCP server env is frozen at process start (native-source fix,
+    2026-12-07).
 
     Returns the final assistant text to reply with.
     """
@@ -924,6 +956,10 @@ def execute_turn(
     # waits for this run's agent_settled specifically (02 section 1.5#19).
     generation = proc.settled_generation
     marker = write_receipt_pending(workspace, room_id, str(event.get("event_id") or ""))
+    # Per-turn trusted origin for Task create; overwritten atomically before
+    # every prompt so session/process reuse cannot replay a stale source.
+    native_source = write_native_source(
+        workspace, room_id, str(event.get("event_id") or ""), str(event.get("sender") or ""))
     data = proc.prompt(task_text, timeout=PI_PROMPT_ACK_TIMEOUT_SECONDS)
     disposition = str(data.get("disposition") or "")
     if disposition == "handled":
@@ -931,6 +967,8 @@ def execute_turn(
         # session, so retract the marker the extension would otherwise
         # attribute to the next turn's consumption.
         marker.unlink(missing_ok=True)
+        if native_source is not None:
+            native_source.unlink(missing_ok=True)
         entry.last_activity = time.time()
         return "已收到（本次未启动运行）"
     if disposition != "started":

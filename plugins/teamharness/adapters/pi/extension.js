@@ -25,6 +25,15 @@
 // - Tool gating (design §11 D7, v1 minimal = workspace write boundary) is the
 //   `tool_call` handler returning {block, reason} (ToolCallEventResult,
 //   types.ts:1483). "Ask" semantics stay v2 per design G6.
+// - Native source binding (2026-12-07): the bridge writes the current turn's
+//   Matrix origin to `$TEAMHARNESS_WORKSPACE/.agentteams/pi-native-source.json`
+//   before every prompt; `before_agent_start` records it in-process and the
+//   `tool_call` handler injects it into `mcp__teamharness__task` action=create
+//   (the QwenPaw adapter's on_acting equivalent). Pi validates tool arguments
+//   before the hook and executes the hook-mutated args object without
+//   revalidation (packages/agent/src/agent-loop.ts prepareToolCall ->
+//   executePreparedToolCall), so the private field never appears in the
+//   model-facing schema and the model cannot choose the origin.
 import { readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 
@@ -37,6 +46,14 @@ const log = (message) => {
 };
 
 let teamContext = "";
+
+// One current Matrix origin per worker/process. The bridge processes Matrix
+// events sequentially and atomically replaces the file before each prompt, so
+// a reused or resumed Pi process never observes a previous turn's source.
+// Reading happens at turn start (before_agent_start); the tool-call hook below
+// consumes the value for the whole run, including the model's tool loop.
+const NATIVE_SOURCE_RELATIVE_PATH = join(".agentteams", "pi-native-source.json");
+let nativeSource = null;
 
 // Minimal line-based parse of the top-level team:/member: scalar blocks of
 // runtime.yaml (same no-YAML-dependency strategy as
@@ -103,6 +120,25 @@ function loadRuntimeContext() {
   ].join("\n");
 }
 
+// Fail closed: missing, unreadable, or malformed identity leaves the binding
+// empty so Task creation reports "native original-conversation context
+// unavailable" instead of creating a Task from an unverifiable origin.
+function readNativeSource() {
+  const workspace = process.env.TEAMHARNESS_WORKSPACE;
+  if (!workspace) return null;
+  let data;
+  try {
+    data = JSON.parse(readFileSync(join(workspace, NATIVE_SOURCE_RELATIVE_PATH), "utf8"));
+  } catch {
+    return null;
+  }
+  const eventId = typeof data.event_id === "string" ? data.event_id : "";
+  const roomId = typeof data.room_id === "string" ? data.room_id : "";
+  const userId = typeof data.sender === "string" ? data.sender : "";
+  if (!eventId.startsWith("$") || !roomId.startsWith("!") || !userId.startsWith("@")) return null;
+  return { eventId, roomId, userId };
+}
+
 // design section 6 row 5: consume every pending receipt marker file left by
 // the bridge (one file per Matrix event, $WORKSPACE/.agentteams/
 // pi-receipt-pending/) and persist each as a custom session entry. The
@@ -161,6 +197,10 @@ export default function (pi) {
   // design §6 row 2 + "extension append > default" precedence.
   pi.on("before_agent_start", (event) => {
     consumeReceiptMarkers(pi);
+    nativeSource = readNativeSource();
+    if (nativeSource) {
+      log(`native source ${nativeSource.eventId} room=${nativeSource.roomId} sender=${nativeSource.userId}`);
+    }
     if (!teamContext) return;
     const options = event.systemPromptOptions;
     if (options.appendSystemPrompt.includes("TeamHarness Runtime Context")) return;
@@ -204,6 +244,18 @@ export default function (pi) {
   // and symlink targets are not resolved (documented boundary).
   const workspaceRoot = resolve(process.env.TEAMHARNESS_WORKSPACE || process.cwd());
   pi.on("tool_call", (event) => {
+    // Native source binding (2026-12-07): the model can never choose the Task
+    // origin — drop any private field it produced (same rule as the QwenPaw
+    // adapter on_acting strip) and inject the trusted current-turn origin only
+    // for create. Other Task actions keep their public argument surface only.
+    if (event.toolName === "mcp__teamharness__task" && event.input
+        && typeof event.input === "object" && !Array.isArray(event.input)) {
+      delete event.input._nativeSource;
+      delete event.input._nativeRunId;
+      if (event.input.action === "create" && nativeSource) {
+        event.input._nativeSource = { ...nativeSource };
+      }
+    }
     if (event.toolName !== "write" && event.toolName !== "edit") return;
     const target = String((event.input && event.input.path) || "");
     if (!target) return;
