@@ -152,6 +152,26 @@ function rolePromptName(role) {
   return "";
 }
 
+// Pi exposes TeamHarness only as MCP tools, while the shipped leader/worker
+// prompts speak generically (native tools/skills). This adapter note maps the
+// Task lifecycle onto the Pi MCP surface and records the review-before-accept
+// requirement the managed task service enforces; it also tells the model not
+// to reverse-engineer these contracts from framework sources.
+const PI_MCP_TASK_SURFACE = [
+  "# Pi MCP Task Surface (adapter note)",
+  "",
+  "TeamHarness is mounted as MCP tools in this runtime: `mcp__teamharness__task`",
+  "for Task actions and `mcp__teamharness__taskflow` for Task lifecycle calls.",
+  "For a submitted candidate, record the business review first: `taskflow`",
+  "action `review_task` with payload {taskId, submissionId, verdict, note};",
+  "the Task service rejects `task accept` with review_missing until that record",
+  "exists. Then call `task` action `accept` with the exact submissionId and your",
+  "evidence. For assigned work, call `task` action `begin` before domain work and",
+  "`task` action `submit` with output-relative files once the real checks pass.",
+  "Do not inspect framework source or implementation modules to infer these",
+  "contracts; use the MCP tools and their returned state.",
+].join("\n");
+
 // Read TEAMS.md + the role prompt from the baked TeamHarness plugin directory
 // ($AGENTTEAMS_PLUGIN_DIR/prompts/..., the same asset tree QwenPaw binds into
 // its system prompt). Missing assets keep the pre-fix prompt (no crash): the
@@ -171,7 +191,7 @@ function loadRoleProtocol() {
   try {
     const teamPrompt = readFileSync(join(pluginDir, "prompts", "team", "TEAMS.md"), "utf8").trim();
     const rolePrompt = readFileSync(join(pluginDir, "prompts", "agent", promptFile), "utf8").trim();
-    const text = ["# TeamHarness Role Protocol", teamPrompt, rolePrompt].filter(Boolean).join("\n\n");
+    const text = ["# TeamHarness Role Protocol", teamPrompt, rolePrompt, PI_MCP_TASK_SURFACE].filter(Boolean).join("\n\n");
     log(`role protocol loaded (${promptFile}, ${text.length} chars)`);
     return text;
   } catch (error) {

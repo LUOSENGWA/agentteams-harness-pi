@@ -125,6 +125,20 @@ test("worker role receives the worker Task lifecycle protocol", (t) => {
   assert.match(prompt, /Begin the assigned execution/);
 });
 
+test("adapter note maps the Task lifecycle onto the Pi MCP surface", (t) => {
+  const state = installFactory({ role: "worker" });
+  t.after(state.restore);
+  start(state.handlers);
+  const prompt = state.turn();
+  assert.match(prompt, /# Pi MCP Task Surface/);
+  assert.ok(prompt.includes("mcp__teamharness__task"));
+  assert.ok(prompt.includes("mcp__teamharness__taskflow"));
+  assert.ok(prompt.includes("review_task"));
+  assert.ok(prompt.includes("review_missing"));
+  assert.ok(prompt.includes("action `begin`"));
+  assert.ok(prompt.includes("Do not inspect framework source"));
+});
+
 test("remote-member role receives the remote member protocol", (t) => {
   const state = installFactory({ role: "remote_member" });
   t.after(state.restore);

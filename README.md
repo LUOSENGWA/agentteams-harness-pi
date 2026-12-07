@@ -169,6 +169,14 @@ gets the role protocol without duplicating the runtime context. Missing plugin
 assets or an unset `AGENTTEAMS_PLUGIN_DIR` fail open (no crash; pre-fix prompt
 remains).
 
+The role block also carries a short Pi adapter note (`# Pi MCP Task Surface`)
+that maps the generic Task protocol onto this runtime's MCP tool names and
+states the review-before-accept contract the managed task service enforces
+(`taskflow` `review_task` then `task` `accept` with the exact submissionId; a
+worker calls `begin` then `submit`). Without that mapping the shipped role
+prompts speak of native tools/skills the Pi runtime does not expose, and a
+model falls back to reading framework source.
+
 This is the Pi analogue of the QwenPaw/DSH prompt binding; it is what makes the
 standard `task` / `taskflow` MCP actions discoverable as obligations instead of
 an invitation to read the framework sources. No Dockerfile change is needed:
