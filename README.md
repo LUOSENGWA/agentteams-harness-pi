@@ -51,6 +51,7 @@ contract, §4 entrypoint, §6 extension mapping, §7 health, §8 baked-in manife
 | `tests/test_pi_recovery_claim.py` | Native Task recovery claim tests: verified assignment -> claim gate, idempotent same-process claims, replacement-process generation fencing, startup recoverable sweep, claim-before-prompt ordering, fail-open logging (2026-12-07 Pi worker fix) |
 | `tests/pi_extension_receipts_test.mjs` | Extension receipt-marker behavioral test (node:test, design §6 row 5; run by `make test`) |
 | `tests/pi_extension_native_source_test.mjs` | Extension native-source binding tests: create gets the current Human turn's origin, model-supplied private fields are dropped, non-create stays unbound, stale/malformed sources fail closed (2026-12-07 Pi Leader fix) |
+| `tests/pi_extension_role_protocol_test.mjs` | Extension role-protocol injection tests: team_leader/worker/remote_member get TEAMS.md + the matching agent prompt from the baked TeamHarness assets, idempotent append, env-role fallback, missing assets/plugin dir fail open with the runtime context intact (2026-12-07 Pi role prompt fix) |
 | `tests/pi_smoke_support.py` | W7 smoke helpers (mock SSE gateway, models.json writer, pi binary discovery, session-dir encoding) |
 | `tests/test_pi_rpc_smoke.py` | W7 smoke item 1: real-pi RPC full-turn against the mock gateway (design §9.1.3) |
 | `tests/test_pi_session_recovery_smoke.py` | W7 smoke item 2: pre-seeded session resume by id + entry visibility (design §9.1.3) |
@@ -146,6 +147,33 @@ The bridge now runs the same claim semantics through the shared
 Boundary: the claim sweep establishes ownership only; re-prompting an
 interrupted turn still follows Matrix delivery (the task-assigned notification)
 — autonomous wake from a purely controller-side scan is a follow-up.
+
+## TeamHarness role protocol injection (Pi role prompt fix, 2026-12-07)
+
+TeamHarness binds a shared team contract (`prompts/team/TEAMS.md`) plus one
+role contract (`prompts/agent/{leader,worker,remote-member}.md`) into the
+native system prompt. QwenPaw (`_team_prompt`) and DeepSeek Harness
+(`context.js`) load them from the plugin asset tree. The Pi image carries the
+same tree at `/opt/agentteams/plugins/teamharness/prompts/` (teamharness build
+context), but the extension only injected the runtime team/member scalars, so a
+Pi Worker/Leader model did not know the Task begin/verify/submit obligations
+and explored framework source instead.
+
+`session_start` now loads `TEAMS.md` + the role prompt matching `member.role`
+(leader variants -> `leader.md`, worker/standalone -> `worker.md`, remote ->
+`remote-member.md`; manager is not a supported Pi runtime role and stays
+unbound), and `before_agent_start` appends them as a
+`# TeamHarness Role Protocol` block together with the runtime context. The two
+blocks are independently idempotent: a resumed process upgraded to a new image
+gets the role protocol without duplicating the runtime context. Missing plugin
+assets or an unset `AGENTTEAMS_PLUGIN_DIR` fail open (no crash; pre-fix prompt
+remains).
+
+This is the Pi analogue of the QwenPaw/DSH prompt binding; it is what makes the
+standard `task` / `taskflow` MCP actions discoverable as obligations instead of
+an invitation to read the framework sources. No Dockerfile change is needed:
+the asset tree is already part of the teamharness build context copied into
+the image.
 
 ## Known skeleton limitations
 

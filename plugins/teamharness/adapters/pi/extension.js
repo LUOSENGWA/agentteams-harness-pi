@@ -34,6 +34,15 @@
 //   revalidation (packages/agent/src/agent-loop.ts prepareToolCall ->
 //   executePreparedToolCall), so the private field never appears in the
 //   model-facing schema and the model cannot choose the origin.
+// - Role protocol injection (2026-12-07, #1781 acceptance gap): the image's
+//   TeamHarness build context already carries prompts/team/TEAMS.md and
+//   prompts/agent/{leader,worker,remote-member}.md. QwenPaw and DeepSeek
+//   Harness bind those role prompts into the native system prompt; Pi only
+//   received the runtime team/member scalars, so a Pi Worker/Leader model did
+//   not know the Task begin/verify/submit obligations and explored framework
+//   source instead. Load TEAMS.md + the member role's agent prompt from
+//   AGENTTEAMS_PLUGIN_DIR at session start and append them with the runtime
+//   context (idempotent against double-append).
 import { readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 
@@ -46,6 +55,8 @@ const log = (message) => {
 };
 
 let teamContext = "";
+let memberRole = "";
+let roleProtocol = "";
 
 // One current Matrix origin per worker/process. The bridge processes Matrix
 // events sequentially and atomically replaces the file before each prompt, so
@@ -96,6 +107,10 @@ function loadRuntimeContext() {
     }
     if (value) scalars[`${section}.${key}`] = value;
   }
+  // The role selects the TeamHarness role protocol prompt (leader/worker/
+  // remote-member); the same runtime projection drives the MCP role contract,
+  // so read it here with the controller-issued environment role as fallback.
+  memberRole = scalars["member.role"] || process.env.AGENTTEAMS_AGENT_ROLE || "";
   const lines = [];
   if (scalars["team.name"]) lines.push(`team.name: ${scalars["team.name"]}`);
   for (const field of ["name", "runtimeName", "role", "matrixUserId", "personalRoomId"]) {
@@ -118,6 +133,51 @@ function loadRuntimeContext() {
     "the bridge delivers outbox files to the same Matrix room after the",
     "turn settles.",
   ].join("\n");
+}
+
+function normalizedRole(role) {
+  return String(role || "").trim().toLowerCase().replace(/_/g, "-");
+}
+
+// Same role mapping as the shipped TeamHarness adapters (QwenPaw
+// adapters/teamharness/plugin.py _team_prompt and DeepSeek Harness
+// adapters/deepseek-harness/context.js rolePromptName). Manager is not a
+// supported Pi runtime role in v1, so it stays unbound instead of loading
+// the QwenPaw/OpenClaw manager contract.
+function rolePromptName(role) {
+  const normalized = normalizedRole(role);
+  if (normalized === "team-leader" || normalized === "teamleader" || normalized === "leader") return "leader.md";
+  if (normalized === "worker" || normalized === "standalone") return "worker.md";
+  if (normalized === "remote" || normalized === "remote-member") return "remote-member.md";
+  return "";
+}
+
+// Read TEAMS.md + the role prompt from the baked TeamHarness plugin directory
+// ($AGENTTEAMS_PLUGIN_DIR/prompts/..., the same asset tree QwenPaw binds into
+// its system prompt). Missing assets keep the pre-fix prompt (no crash): the
+// runtime context still tells the model where it runs.
+function loadRoleProtocol() {
+  const pluginDir = process.env.AGENTTEAMS_PLUGIN_DIR;
+  if (!pluginDir) {
+    log("AGENTTEAMS_PLUGIN_DIR unset; no role protocol injected");
+    return "";
+  }
+  const role = memberRole || process.env.AGENTTEAMS_AGENT_ROLE || "";
+  const promptFile = rolePromptName(role);
+  if (!promptFile) {
+    log(`no TeamHarness role protocol for role ${role || "(unknown)"}`);
+    return "";
+  }
+  try {
+    const teamPrompt = readFileSync(join(pluginDir, "prompts", "team", "TEAMS.md"), "utf8").trim();
+    const rolePrompt = readFileSync(join(pluginDir, "prompts", "agent", promptFile), "utf8").trim();
+    const text = ["# TeamHarness Role Protocol", teamPrompt, rolePrompt].filter(Boolean).join("\n\n");
+    log(`role protocol loaded (${promptFile}, ${text.length} chars)`);
+    return text;
+  } catch (error) {
+    log(`role protocol unavailable: ${error instanceof Error ? error.message : String(error)}`);
+    return "";
+  }
 }
 
 // Fail closed: missing, unreadable, or malformed identity leaves the binding
@@ -191,7 +251,9 @@ export default function (pi) {
   // the current projection too.
   pi.on("session_start", (event) => {
     teamContext = loadRuntimeContext();
-    log(`session_start (${event.reason}): team context ${teamContext ? "loaded" : "absent"}`);
+    roleProtocol = loadRoleProtocol();
+    log(`session_start (${event.reason}): team context ${teamContext ? "loaded" : "absent"}; `
+      + `role protocol ${roleProtocol ? "loaded" : "absent"} (role=${memberRole || "?"})`);
   });
 
   // design §6 row 2 + "extension append > default" precedence.
@@ -201,12 +263,18 @@ export default function (pi) {
     if (nativeSource) {
       log(`native source ${nativeSource.eventId} room=${nativeSource.roomId} sender=${nativeSource.userId}`);
     }
-    if (!teamContext) return;
+    // Role protocol (Task begin/verify/submit obligations) and runtime context
+    // are separate appendSystemPrompt blocks with independent idempotence: a
+    // resumed room process may have the old context but still needs the role
+    // prompt after an image upgrade (and vice versa).
     const options = event.systemPromptOptions;
-    if (options.appendSystemPrompt.includes("TeamHarness Runtime Context")) return;
-    options.appendSystemPrompt = options.appendSystemPrompt
-      ? `${options.appendSystemPrompt}\n\n${teamContext}`
-      : teamContext;
+    const current = typeof options.appendSystemPrompt === "string" ? options.appendSystemPrompt : "";
+    const additions = [];
+    if (roleProtocol && !current.includes("TeamHarness Role Protocol")) additions.push(roleProtocol);
+    if (teamContext && !current.includes("TeamHarness Runtime Context")) additions.push(teamContext);
+    if (additions.length === 0) return;
+    const block = additions.join("\n\n");
+    options.appendSystemPrompt = current ? `${current}\n\n${block}` : block;
   });
 
   // design §6 row 4: mount the TeamHarness stdio MCP server (mcp/server.py,
