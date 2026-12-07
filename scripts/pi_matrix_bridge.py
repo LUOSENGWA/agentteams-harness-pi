@@ -936,8 +936,14 @@ def execute_turn(
     room_label: str,
     workspace: Path,
     attachment_max_bytes: int,
+    *,
+    claimer: "TaskRecoveryClaimer | None" = None,
 ) -> str:
     """Run one Matrix task through the room's Pi process (design section 5.2).
+
+    Claims the assigned Task execution before prompting when the event is a
+    verified task-assigned notification, so the model's task begin satisfies
+    the Controller execution-owner fence (native recovery claim, 2026-12-07).
 
     Publishes the turn's Matrix origin (room/event/sender) to the extension
     before prompting, so a Pi Leader can create a Task from the Human turn even
@@ -946,6 +952,8 @@ def execute_turn(
 
     Returns the final assistant text to reply with.
     """
+    if claimer is not None:
+        claimer.claim_event(event)
     room_id = event["room_id"]
     entry = pool.acquire(room_id, room_label)
     proc = entry.proc
@@ -1018,6 +1026,130 @@ def handle_control_event(pool: PiProcessPool, event: dict[str, Any], own_user_id
     return None
 
 
+def coordination_task_id(event: dict[str, Any]) -> str:
+    """Task ID of a verified task-assigned notification, or "".
+
+    matrix_channel keeps the authenticated coordination channel metadata on the
+    event (a Task notification is only admitted after task_coordination
+    verified the receipt against the Controller). Only an assignment makes this
+    worker the native execution owner; other Task notifications are lifecycle
+    messages for a Leader, not work this process may begin.
+    """
+    meta = event.get("_task_protocol_meta")
+    if not isinstance(meta, dict):
+        return ""
+    coordination = meta.get("teamharness_coordination")
+    if not isinstance(coordination, dict) or coordination.get("kind") != "task_assigned":
+        return ""
+    task_id = str(coordination.get("task_id") or "").strip()
+    return task_id if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", task_id) else ""
+
+
+class TaskRecoveryClaimer:
+    """Claim native Task executions for this bridge process (recovery contract).
+
+    QwenPaw and DSH claim a dispatched execution before the model calls
+    task begin: the Controller fences begin/submit on the execution owner
+    (process_id/instance_id/generation), and an unowned record is rejected with
+    HTTP 409 "task execution changed". The Pi bridge only registered its
+    runtime start, so Task execution ownership stayed empty and Pi workers
+    could never begin a Task.
+
+    Recovery.claim posts
+    POST /api/v1/tasks/{id}/execution {action: claim, instance_id, process_id}
+    with the bridge process identity (the TeamHarness MCP child inherits the
+    same AGENTTEAMS_PROCESS_ID, so task begin satisfies the owner fence).
+    Claims are idempotent for the same process (no generation bump); after a
+    restart the new process identity bumps the generation and retires the
+    previous run, which is the recovery fence.
+
+    Integration points (minimal, delivery-driven):
+    - execute_turn claims the assigned Task before prompting the model, so
+      task begin in that turn is admitted;
+    - claim_recoverable sweeps tasks already recoverable for this worker at
+      bridge startup (claim/fencing only; re-prompting an interrupted turn
+      remains Matrix-delivery driven).
+    Failures are logged and not retried here: a claim is an admission gate and
+    the Controller still fails begin closed, so a transient error must not
+    duplicate the Matrix turn.
+    """
+
+    def __init__(self, recovery: Any = None) -> None:
+        self._recovery = recovery
+        self._claimed: set[str] = set()
+
+    @property
+    def recovery(self) -> Any:
+        if self._recovery is None:
+            try:
+                from task_recovery import Recovery, enabled
+            except ImportError:
+                return None
+            if not enabled():
+                return None
+            self._recovery = Recovery()
+        return self._recovery
+
+    def claim_event(self, event: dict[str, Any]) -> dict[str, Any] | None:
+        task_id = coordination_task_id(event)
+        if not task_id:
+            return None
+        return self.claim(task_id)
+
+    def claim(self, task_id: str, *, snapshot: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Claim one assigned execution; returns the claimed task or None."""
+        if task_id in self._claimed:
+            return None
+        recovery = self.recovery
+        if recovery is None:
+            return None
+        try:
+            snapshot = snapshot or recovery.discover(include_waiting=True)
+            entry = next((entry for entry in snapshot.get("tasks") or []
+                          if (entry.get("task") or {}).get("task_id") == task_id), None)
+            if entry is None:
+                print(f"[agentteams-pi-worker] recovery claim skipped task={task_id}: not recoverable", flush=True)
+                trace_event("pi.recovery.claim_skipped", task_id=task_id, reason="not_recoverable")
+                return None
+            claimed = recovery.claim(snapshot, entry)
+            task = claimed.get("task") or {}
+            execution = task.get("execution") or {}
+            self._claimed.add(task_id)
+            print(f"[agentteams-pi-worker] recovery claim task={task_id} state={execution.get('state')} "
+                  f"generation={execution.get('generation')}", flush=True)
+            trace_event("pi.recovery.claimed", task_id=task_id, state=execution.get("state"),
+                        generation=execution.get("generation"))
+            return task
+        except Exception as error:
+            # A conflict or transient Controller error keeps the Matrix turn;
+            # begin/submit fails closed at the Controller instead of replaying.
+            print(f"[agentteams-pi-worker] recovery claim skipped task={task_id}: "
+                  f"{type(error).__name__}: {error}", flush=True)
+            trace_event("pi.recovery.claim_failed", task_id=task_id,
+                        error_type=type(error).__name__, error=str(error)[:1024])
+            return None
+
+    def claim_recoverable(self) -> list[str]:
+        """Claim every Task already recoverable for this worker (startup sweep)."""
+        recovery = self.recovery
+        if recovery is None:
+            return []
+        try:
+            snapshot = recovery.discover(include_waiting=True)
+        except Exception as error:
+            print(f"[agentteams-pi-worker] recovery scan skipped: {type(error).__name__}: {error}", flush=True)
+            trace_event("pi.recovery.scan_failed", error_type=type(error).__name__, error=str(error)[:1024])
+            return []
+        claimed: list[str] = []
+        for entry in snapshot.get("tasks") or []:
+            task_id = str((entry.get("task") or {}).get("task_id") or "").strip()
+            if task_id and self.claim(task_id, snapshot=snapshot) is not None:
+                claimed.append(task_id)
+        if claimed:
+            trace_event("pi.recovery.scanned", claimed=claimed)
+        return claimed
+
+
 class PiWorkerBridge:
     """Wires the Matrix loop, process pool, mirror uplink and receipts."""
 
@@ -1045,6 +1177,10 @@ class PiWorkerBridge:
         self.room_types = room_types
         self.agent_user_ids = agent_user_ids
         self.state_path = runtime_path.parent / "matrix-bridge-state.json"
+        # Native Task recovery claim (2026-12-07): the bridge owns the process
+        # identity the Controller fences begin/submit on, so it claims the
+        # assigned execution before the model turn. QwenPaw/DSH parity.
+        self.claimer = TaskRecoveryClaimer()
         try:
             from agentteams_receipts import Receipts
             role = runtime_section(runtime_path, "member").get("role")
@@ -1140,7 +1276,8 @@ class PiWorkerBridge:
             answer = ""
             if cached is None:
                 room_label = "personal" if self.room_types.get(room_id) == "personal" else "team"
-                answer = execute_turn(self.pool, self.client, event, room_label, self.workspace, attachment_max_bytes)
+                answer = execute_turn(self.pool, self.client, event, room_label, self.workspace,
+                                      attachment_max_bytes, claimer=self.claimer)
                 self.state.mark_answer(event_id, answer, [])
                 self.state.save()
                 push_runtime_state(self.worker_name, self.state_path)
@@ -1248,8 +1385,7 @@ def main() -> int:
     threading.Thread(target=serve_health, kwargs={"pool": pool}, name="health", daemon=True).start()
     threading.Thread(target=reaper_loop, args=(bridge, 30.0), name="reaper", daemon=True).start()
 
-    print(f"[agentteams-pi-worker] ready worker={worker_name} rooms={len(room_types)} model={model_id}", flush=True)
-    trace_event("runtime.ready", evidence="matrix_sync")
+    print(f"[agentteams-pi-worker] bridge up worker={worker_name} rooms={len(room_types)} model={model_id}", flush=True)
     if os.getenv("AGENTTEAMS_CONTROLLER_URL"):
         # Register this native start so a pending handoff can move from
         # creating to recovering. The shared WorkerMatrix helper refuses a
@@ -1267,6 +1403,13 @@ def main() -> int:
                 recovery.request("POST", "runtime/matrix", start, create=True)
         except Exception as error:
             print(f"[agentteams-pi-worker] runtime start registration failed: {type(error).__name__}: {error}", flush=True)
+        # Native recovery claim sweep: claim Tasks already assigned to this
+        # worker before readiness, so a Controller dispatch made while the
+        # worker was starting/restarting already has a live execution owner.
+        # (QwenPaw/DSH scan their recoverable Tasks before report-ready.)
+        claimed = bridge.claimer.claim_recoverable()
+        if claimed:
+            print(f"[agentteams-pi-worker] recovery claimed={claimed}", flush=True)
         try:
             from worker_handoff import recovery_scanned
             recovery_scanned()
@@ -1274,6 +1417,8 @@ def main() -> int:
             print(f"[agentteams-pi-worker] handoff readiness marker failed: {type(error).__name__}: {error}", flush=True)
         subprocess.run(["agt", "worker", "report-ready", "--name",
                         os.getenv("AGENTTEAMS_WORKER_CR_NAME", worker_name)], check=True)
+    print(f"[agentteams-pi-worker] ready worker={worker_name} rooms={len(room_types)} model={model_id}", flush=True)
+    trace_event("runtime.ready", evidence="matrix_sync_and_task_scan")
 
     since = state.next_batch
     return bridge.run(since)

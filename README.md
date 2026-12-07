@@ -40,7 +40,7 @@ contract, §4 entrypoint, §6 extension mapping, §7 health, §8 baked-in manife
 | `harness-health` wrapper | — generated inside the Dockerfile (`RUN printf`), not a repo file |
 | `scripts/pi-worker-entrypoint.sh` | 15-step worker entrypoint (design §4) |
 | `scripts/runtime_env.py` | Repo-local runtime-env helpers (DSH Dockerfile line-69 precedent; not in `shared/lib` at AT_REF) |
-| `scripts/pi_matrix_bridge.py` | Matrix bridge: legacy DSH-shaped loop + per-room Pi RPC process pool + turn lifecycle + session mirror uplink + receipt marker handoff + per-turn native-source publication for Task create (design §5, W4; §6 row 5, W5; 2026-12-07 Pi Leader fix) |
+| `scripts/pi_matrix_bridge.py` | Matrix bridge: legacy DSH-shaped loop + per-room Pi RPC process pool + turn lifecycle + session mirror uplink + receipt marker handoff + per-turn native-source publication for Task create + native recovery claim before task begin (design §5, W4; §6 row 5, W5; 2026-12-07 Pi Leader + Pi worker fixes) |
 | `scripts/pi_rpc_client.py` | Pi RPC protocol primitives: `PiRpcProcess` (correlated command I/O, event subscribers, `wait_settled`, ordered close), `sanitize_session_id`, half-line mirror truncation (design §5.3) |
 | `scripts/bridge_state.py` | Durable Matrix cursor / event dedup (structural copy of harness-deepseek, design §5.4) |
 | `scripts/matrix_channel.py` | Matrix transport + event parsing (structural copy of harness-deepseek, `pi-` transaction prefix, design §5.4) |
@@ -48,6 +48,7 @@ contract, §4 entrypoint, §6 extension mapping, §7 health, §8 baked-in manife
 | `tests/test_health_adapter.py` | Health adapter contract tests (consumed by the health-contract CI job) |
 | `tests/fake_pi.py` + `tests/test_pi_rpc_client.py` | Mock-JSONL Pi RPC protocol suite (design §9.1.1 subset; run by `make test`) |
 | `tests/test_pi_native_source.py` | Native-source publication tests: atomic per-turn file write, malformed identity fail-closed, write-before-prompt ordering, reused-process replacement, handled-disposition retraction (2026-12-07 Pi Leader fix) |
+| `tests/test_pi_recovery_claim.py` | Native Task recovery claim tests: verified assignment -> claim gate, idempotent same-process claims, replacement-process generation fencing, startup recoverable sweep, claim-before-prompt ordering, fail-open logging (2026-12-07 Pi worker fix) |
 | `tests/pi_extension_receipts_test.mjs` | Extension receipt-marker behavioral test (node:test, design §6 row 5; run by `make test`) |
 | `tests/pi_extension_native_source_test.mjs` | Extension native-source binding tests: create gets the current Human turn's origin, model-supplied private fields are dropped, non-create stays unbound, stale/malformed sources fail closed (2026-12-07 Pi Leader fix) |
 | `tests/pi_smoke_support.py` | W7 smoke helpers (mock SSE gateway, models.json writer, pi binary discovery, session-dir encoding) |
@@ -112,6 +113,39 @@ origin; the Controller still verifies the origin event, and the same
 model-can-run-commands boundary already applies to the QwenPaw shell path
 (`creation_command_input` binding) — the file is not a new privilege, but it is
 not model-proof. Bash tool-call interception is v2 scope (G6).
+
+## Native Task recovery claim for task begin (Pi worker fix, 2026-12-07)
+
+The Controller fences a Worker's `task begin`/`submit` on the native
+execution owner (`execution.instance_id/process_id/generation`). QwenPaw and
+DSH claim the dispatched execution before the model begins; the Pi bridge only
+registered its runtime start, so the execution record stayed unowned and
+`mcp__teamharness__task action=begin` failed with HTTP 409
+`task execution changed`.
+
+The bridge now runs the same claim semantics through the shared
+`shared/lib/task_recovery.py` `Recovery` contract
+(no duplicated HTTP logic):
+
+1. On a verified `task_assigned` coordination notification, `execute_turn`
+   claims the Task **before** prompting the model:
+   `POST /api/v1/tasks/{id}/execution {action: claim, instance_id, process_id}`
+   with the bridge process identity. The TeamHarness MCP child inherits
+   `AGENTTEAMS_PROCESS_ID`, so the model's `begin` then matches the owner
+   fence.
+2. At bridge startup (after runtime-start registration, before
+   `report-ready`) it sweeps `GET /api/v1/tasks/recoverable` and claims every
+   recoverable Task already assigned to this worker. This covers a dispatch
+   made while the worker was starting/restarting.
+3. Claims are idempotent for the same process (no generation bump). A
+   replacement bridge process (restart) claims with the new identity; the
+   Controller bumps the generation and retires the previous run, which is the
+   recovery fence. Claim failures are logged and fail open: the Controller
+   still rejects an unowned begin, and the Matrix turn is not replayed.
+
+Boundary: the claim sweep establishes ownership only; re-prompting an
+interrupted turn still follows Matrix delivery (the task-assigned notification)
+— autonomous wake from a purely controller-side scan is a follow-up.
 
 ## Known skeleton limitations
 
