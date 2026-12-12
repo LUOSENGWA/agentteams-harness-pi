@@ -28,6 +28,11 @@ contract, §4 entrypoint, §6 extension mapping, §7 health, §8 baked-in manife
 > drives `GET/POST /v1/packages{,/{install,remove,update,enable,disable}}`
 > through the bridge.
 
+## Runtime config contract
+
+The controller-projected runtime.yaml keys and the bridge environment knobs are
+documented in [docs/runtime-config.md](docs/runtime-config.md).
+
 ## Repository layout
 
 | Path | Purpose |
