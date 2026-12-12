@@ -113,6 +113,50 @@ def runtime_section(path: Path, section: str) -> dict[str, str]:
     return values
 
 
+def runtime_desired_pi_limits(path: Path) -> dict[str, int]:
+    """Read the desired.pi runtime limits from the controller-projected YAML.
+
+    The controller writes these under the top-level desired section
+    (desired.pi.{maxRoomProcesses,idleReapMinutes,turnTimeoutSeconds,
+    mirrorIntervalSeconds}); the bridge applies them over the environment
+    defaults at start, so a written runtime-config value is really consumed.
+    Hand-rolled section read in the style of runtime_section() (no PyYAML
+    dependency in the bridge).
+    """
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return {}
+    values: dict[str, int] = {}
+    in_desired = False
+    in_pi = False
+    for raw in lines:
+        if raw == "desired:":
+            in_desired = True
+            in_pi = False
+            continue
+        if in_desired and raw and not raw.startswith(" "):
+            break
+        if not in_desired:
+            continue
+        if raw == "  pi:":
+            in_pi = True
+            continue
+        if not in_pi:
+            continue
+        if raw and not raw.startswith("    "):
+            in_pi = False
+            continue
+        key, separator, value = raw.strip().partition(":")
+        if not separator:
+            continue
+        try:
+            values[key] = int(value.strip().strip("'\""))
+        except ValueError:
+            continue
+    return values
+
+
 def runtime_matrix_context(runtime_path: Path, worker_name: str, matrix_domain: str) -> tuple[str, dict[str, str]]:
     member = runtime_section(runtime_path, "member")
     team = runtime_section(runtime_path, "team")
@@ -1361,6 +1405,21 @@ def main() -> int:
     matrix_domain = required_env("AGENTTEAMS_MATRIX_DOMAIN")
     pi_agent_dir = Path(os.getenv("PI_CODING_AGENT_DIR") or str(Path.home() / ".pi"))
 
+    # Runtime limits: a written runtime-config value lands in desired.pi and is
+    # applied over the environment defaults here, before the pool/reaper start.
+    global PI_MAX_ROOM_PROCESSES, PI_IDLE_REAP_MINUTES, PI_TURN_TIMEOUT_SECONDS, PI_MIRROR_INTERVAL_SECONDS
+    limits = runtime_desired_pi_limits(runtime_path)
+    PI_MAX_ROOM_PROCESSES = max(1, limits.get("maxRoomProcesses", PI_MAX_ROOM_PROCESSES))
+    PI_IDLE_REAP_MINUTES = max(1, limits.get("idleReapMinutes", PI_IDLE_REAP_MINUTES))
+    PI_TURN_TIMEOUT_SECONDS = max(60, limits.get("turnTimeoutSeconds", PI_TURN_TIMEOUT_SECONDS))
+    PI_MIRROR_INTERVAL_SECONDS = max(5, limits.get("mirrorIntervalSeconds", PI_MIRROR_INTERVAL_SECONDS))
+    print(
+        f"[agentteams-pi-worker] runtime limits max_room_processes={PI_MAX_ROOM_PROCESSES} "
+        f"idle_reap_minutes={PI_IDLE_REAP_MINUTES} turn_timeout_seconds={PI_TURN_TIMEOUT_SECONDS} "
+        f"mirror_interval_seconds={PI_MIRROR_INTERVAL_SECONDS}",
+        flush=True,
+    )
+
     own_user_id, room_types = runtime_matrix_context(runtime_path, worker_name, matrix_domain)
     agent_user_ids = runtime_agent_user_ids(runtime_path)
     if not room_types:
@@ -1379,7 +1438,7 @@ def main() -> int:
     client = MatrixClient(homeserver, token)
     state_path = runtime_path.parent / "matrix-bridge-state.json"
     state = BridgeState.load(state_path)
-    pool = PiProcessPool(workspace, model_id=model_id)
+    pool = PiProcessPool(workspace, model_id=model_id, max_processes=PI_MAX_ROOM_PROCESSES)
     bridge = PiWorkerBridge(client, state, pool, worker_name, runtime_path, workspace, pi_agent_dir, own_user_id, room_types, agent_user_ids)
 
     threading.Thread(target=serve_health, kwargs={"pool": pool}, name="health", daemon=True).start()
