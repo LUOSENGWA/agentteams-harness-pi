@@ -30,10 +30,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=mc /usr/bin/mc /usr/local/bin/mc.bin
 COPY --from=shared . /opt/agentteams/scripts/lib/
 # Build-time assertion: the pinned shared/lib must carry the task_coordination
-# metadata_json overlay. Pi's task_assigned path verifies project_id/assigned_to/
-# notifyTxn from the task meta response; a stale shared/lib raises
+# metadata_json overlay in executable code (not just a comment). Pi's
+# task_assigned path verifies project_id/assigned_to/notifyTxn from the task
+# meta response; a stale shared/lib raises
 # IgnoredNotification("task membership changed") and silently drops the event.
-RUN grep -q 'metadata_json' /opt/agentteams/scripts/lib/task_coordination.py
+RUN grep -Eq '^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=.*metadata_json' \
+        /opt/agentteams/scripts/lib/task_coordination.py
 RUN python3 -m venv /opt/venv/agentteams \
     && /opt/venv/agentteams/bin/pip install --no-cache-dir -r /opt/agentteams/scripts/lib/telemetry/requirements.txt openai==2.54.0
 ENV PATH="/opt/venv/agentteams/bin:${PATH}" \
