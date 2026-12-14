@@ -7,7 +7,7 @@ other runtimes or to the controller.
 
 | Key | Consumer | Effect | Timing |
 |---|---|---|---|
-| `desired.model.model` | `scripts/pi_agent_config.py` | model id written into `.pi/models.json` and `TEAMHARNESS_PI_MODEL` | container start |
+| `desired.model.model` | `scripts/pi_agent_config.py` (`.pi/models.json`); `scripts/runtime_env.py model` (`TEAMHARNESS_PI_MODEL`) | model id written into `.pi/models.json`; the entrypoint also exports `TEAMHARNESS_PI_MODEL` from the same key | container start |
 | `desired.model.gatewayUrl` | same | provider `baseUrl` in `.pi/models.json` (with `/v1` appended when absent) | container start |
 | `desired.model.wire` | same | `models.json` `api` family: `openai-completions` (default) or `openai-responses` | container start |
 | `desired.model.input` | same | `models.json` model `input` modalities (controller model catalog) | container start |
@@ -46,7 +46,7 @@ from the Worker spec env; defaults in parentheses):
 | `AGENTTEAMS_PI_IDLE_REAP_MINUTES` | 30 | idle minutes before a room process is reaped |
 | `AGENTTEAMS_PI_TURN_TIMEOUT_SECONDS` | 1800 | per-turn settle timeout (minimum 60) |
 | `AGENTTEAMS_PI_MIRROR_INTERVAL_SECONDS` | 60 | workspace mirror interval (minimum 5) |
-| `AGENTTEAMS_PI_PACKAGE_OP_TIMEOUT_SECONDS` | 120 | package install/update/remove command timeout |
+| `AGENTTEAMS_PI_PACKAGE_OP_TIMEOUT_SECONDS` | 600 | package install/update/remove command timeout |
 | `AGENTTEAMS_MATRIX_ATTACHMENT_MAX_BYTES` | 25 MiB | inbound attachment materialisation cap |
 | `AGENTTEAMS_MATRIX_EVENT_MAX_ATTEMPTS` | 3 | Matrix event retry attempts |
 | `AGENTTEAMS_MATRIX_RETRY_BASE_SECONDS` | 2 | retry backoff base |

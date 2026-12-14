@@ -191,19 +191,15 @@ an invitation to read the framework sources. No Dockerfile change is needed:
 the asset tree is already part of the teamharness build context copied into
 the image.
 
-## Known skeleton limitations
+## Known limitations and resolved skeleton items
 
-- `agentteams_receipts.py serve --runtime pi` requires the L1 runtime-enum
-  extension (10 → 11, design §2.2) in the AgentTeams core repo (implemented in
-  branch `feat/1681-external-agent-join`); the pinned `AT_REF bb7901c`
-  predates it, so build against a core ref that carries the L1 change.
+- `agentteams_receipts.py serve --runtime pi` is supported by the pinned
+  `AT_REF`: the L1 runtime enum includes `pi`, and `task_coordination.py`
+  carries the `metadata_json` overlay (asserted at image build time).
+  Re-check both when bumping the pin.
 - `harness_health.py --runtime pi` works today (free-string parameter).
-- Matrix bridge W4 is implemented in-repo (protocol unit suite green); the
-  W7 smoke suite verifies the protocol layer against the **real** pi binary
-  on a host/in-image basis (3/3 PASS, 2026-12-03); the remaining
-  in-container end-to-end path (built image + homeserver round-trip +
-  mc mirror + receipts closure) is the next runtime-line milestone.
-- The W5 worker receipt chain is implemented in-repo (bridge marker file →
-  extension custom-entry commit → serve-side `scan_inputs` pi branch, design
-  §6 row 5); its in-container end-to-end path is covered by the same
-  runtime-line milestone.
+- Matrix bridge W4 and the W5 worker receipt chain are implemented in-repo
+  (protocol unit suite green), and the in-container end-to-end path (built
+  image + homeserver round-trip + mc mirror + receipts closure) is complete.
+  The W7 smoke suite verifies the protocol layer against the **real** pi binary
+  on a host/in-image basis (3/3 PASS, 2026-12-03).

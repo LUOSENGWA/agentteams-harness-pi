@@ -2,8 +2,9 @@
 """Resolve the small environment differences between AgentTeams and the Pi runtime.
 
 Repo-local copy following the DSH harness pattern (its Dockerfile line 69):
-shared/lib at the AT_REF pin does not contain runtime_env.py (verified against
-AgentTeams bb7901c:shared/lib), so it cannot be reused from shared/lib.
+shared/lib at the current AT_REF pin (b89d140, see versions.env) does not
+contain runtime_env.py, so it cannot be reused from shared/lib. Re-check when
+bumping AT_REF.
 Compared with the DSH copy: the DSH-only worker_environment() projection helper
 is dropped (Pi bridge projection is W4 scope) and deepseek_base_url() is renamed
 gateway_base_url() to stay runtime-neutral.

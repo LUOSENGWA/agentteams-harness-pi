@@ -89,9 +89,10 @@ COPY pi-baked-in.json /opt/agentteams/pi-baked-in.json
 
 COPY scripts/pi-worker-entrypoint.sh /opt/agentteams/scripts/pi-worker-entrypoint.sh
 # scripts/runtime_env.py is shipped repo-local (DSH precedent, its Dockerfile line 69):
-# shared/lib at the AT_REF pin does NOT contain runtime_env.py (verified against
-# AgentTeams bb7901c:shared/lib), so the "zero-modification reuse from shared/lib"
-# claim of design §3 line 83 is not satisfiable at this pin.
+# shared/lib at the current AT_REF pin (b89d140, see versions.env) does NOT
+# contain runtime_env.py, so the "zero-modification reuse from shared/lib"
+# claim of design §3 line 83 is not satisfiable at this pin. Re-check when
+# bumping AT_REF.
 COPY scripts/runtime_env.py /opt/agentteams/scripts/runtime_env.py
 # W4 bridge (design section 5): the Matrix loop plus the per-room Pi RPC
 # process pool and its protocol layer. bridge_state.py / matrix_channel.py
