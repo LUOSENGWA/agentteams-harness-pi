@@ -29,6 +29,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=mc /usr/bin/mc /usr/local/bin/mc.bin
 COPY --from=shared . /opt/agentteams/scripts/lib/
+# Build-time assertion: the pinned shared/lib must carry the task_coordination
+# metadata_json overlay. Pi's task_assigned path verifies project_id/assigned_to/
+# notifyTxn from the task meta response; a stale shared/lib raises
+# IgnoredNotification("task membership changed") and silently drops the event.
+RUN grep -q 'metadata_json' /opt/agentteams/scripts/lib/task_coordination.py
 RUN python3 -m venv /opt/venv/agentteams \
     && /opt/venv/agentteams/bin/pip install --no-cache-dir -r /opt/agentteams/scripts/lib/telemetry/requirements.txt openai==2.54.0
 ENV PATH="/opt/venv/agentteams/bin:${PATH}" \
@@ -96,6 +101,10 @@ COPY scripts/pi_matrix_bridge.py /opt/agentteams/scripts/pi_matrix_bridge.py
 COPY scripts/pi_rpc_client.py /opt/agentteams/scripts/pi_rpc_client.py
 COPY scripts/bridge_state.py /opt/agentteams/scripts/bridge_state.py
 COPY scripts/matrix_channel.py /opt/agentteams/scripts/matrix_channel.py
+# v8: one renderer materialises runtime.yaml into models.json, settings.json
+# and mcp.json. It runs under TEAMHARNESS_PYTHON (PyYAML is in the shared lib
+# requirements), so it must be shipped next to runtime_env.py.
+COPY scripts/pi_agent_config.py /opt/agentteams/scripts/pi_agent_config.py
 
 RUN chmod +x /opt/agentteams/scripts/lib/mc-wrapper.sh \
         /opt/agentteams/scripts/pi-worker-entrypoint.sh \

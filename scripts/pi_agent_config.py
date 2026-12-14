@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Materialise the controller-projected runtime.yaml into the Pi agentDir.
+
+One renderer writes all three files the managed Pi worker consumes:
+
+  models.json   gateway provider + model capability metadata (apiKey is the
+                literal "$AGENTTEAMS_WORKER_GATEWAY_KEY" reference, resolved
+                by Pi at request time; no credential is written to disk)
+  settings.json merge of the managed Pi 1.7.0 settings keys, preserving the
+                bridge-owned "packages" declaration and unknown keys
+  mcp.json      assigned MCP servers (desired.mcpServers); servers on the
+                gateway origin get the worker gateway key as a ${ENV} header
+                reference
+
+The script is local and offline: it never calls the network and never prints
+credential values. It runs once from the entrypoint after the runtime.yaml
+download and before the Matrix bridge starts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import yaml
+
+PROVIDER_ID = "agentteams-gateway"
+GATEWAY_KEY_ENV = "AGENTTEAMS_WORKER_GATEWAY_KEY"
+MODELS_SCHEMA = "https://pi.dev/schemas/models.schema.json"
+MCP_SCHEMA = "https://pi.dev/schemas/mcp.schema.json"
+DEFAULT_MAX_TOKENS = 16384
+THINKING_LEVELS = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
+MCP_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
+MANAGED_SETTINGS_TOP = ("defaultTools", "defaultThinkingLevel")
+MANAGED_SECTION_KEYS = {
+    "compaction": ("enabled", "reserveTokens", "keepRecentTokens"),
+    "retry": ("enabled", "maxRetries", "baseDelayMs"),
+}
+
+
+def _warning(message: str) -> None:
+    print(f"[pi-agent-config] WARN: {message}", file=sys.stderr)
+
+
+def _as_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
+
+
+def load_runtime_config(path: Path) -> dict[str, Any]:
+    record = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(record, dict):
+        raise ValueError("runtime.yaml is not a mapping")
+    desired = record.get("desired")
+    if not isinstance(desired, dict):
+        raise ValueError("runtime.yaml has no desired section")
+    return desired
+
+
+def normalize_gateway_url(raw: str) -> str:
+    """The gateway convention is a bare host:port; OpenAI clients append /v1."""
+    gateway = raw.strip().rstrip("/")
+    if not gateway:
+        return ""
+    if gateway.endswith("/v1"):
+        return gateway
+    return f"{gateway}/v1"
+
+
+def _origin(raw: str) -> str:
+    try:
+        parts = urlsplit(raw.strip())
+    except ValueError:
+        return ""
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        return ""
+    port = parts.port
+    if port is None:
+        port = 443 if parts.scheme == "https" else 80
+    return f"{parts.scheme}://{parts.hostname.lower()}:{port}"
+
+
+def build_models(desired: dict[str, Any]) -> dict[str, Any]:
+    model = desired.get("model") if isinstance(desired.get("model"), dict) else {}
+    model_id = str(model.get("model") or "").strip()
+    wire = str(model.get("wire") or "").strip()
+    if wire not in {"openai-completions", "openai-responses"}:
+        wire = "openai-completions"
+    raw_input = model.get("input")
+    modalities = [item.strip() for item in raw_input if isinstance(item, str) and item.strip()] if isinstance(raw_input, list) else []
+    if not modalities:
+        modalities = ["text"]
+    # The controller projects the catalog default into catalogContextWindow and
+    # an optional per-worker override into contextWindow; the override wins.
+    context_window = _as_int(model.get("contextWindow"))
+    if not context_window or context_window <= 0:
+        context_window = _as_int(model.get("catalogContextWindow"))
+    max_tokens = _as_int(model.get("maxTokens"))
+    if not max_tokens or max_tokens <= 0:
+        max_tokens = DEFAULT_MAX_TOKENS
+    reasoning = model.get("reasoning") if isinstance(model.get("reasoning"), bool) else False
+
+    entry: dict[str, Any] = {
+        "id": model_id,
+        "name": "AgentTeams Gateway Model",
+        "input": modalities,
+        "reasoning": reasoning,
+        "maxTokens": max_tokens,
+        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+    }
+    if context_window and context_window > 0:
+        entry["contextWindow"] = context_window
+    return {
+        "$schema": MODELS_SCHEMA,
+        "providers": {
+            PROVIDER_ID: {
+                "api": wire,
+                "baseUrl": normalize_gateway_url(str(model.get("gatewayUrl") or "")),
+                # Literal env reference (not a credential): Pi resolves "$NAME"
+                # from the process environment at request time.
+                "apiKey": f"${GATEWAY_KEY_ENV}",
+                "models": [entry],
+            }
+        },
+    }
+
+
+def build_managed_settings(desired: dict[str, Any]) -> dict[str, Any]:
+    """Select the managed settings.json subset from desired.pi.settings."""
+    pi = desired.get("pi") if isinstance(desired.get("pi"), dict) else {}
+    settings = pi.get("settings") if isinstance(pi.get("settings"), dict) else {}
+    managed: dict[str, Any] = {}
+    tools = settings.get("defaultTools")
+    if isinstance(tools, list):
+        names = [item.strip() for item in tools if isinstance(item, str) and item.strip()]
+        managed["defaultTools"] = names
+    level = settings.get("defaultThinkingLevel")
+    if isinstance(level, str) and level.strip() in THINKING_LEVELS:
+        managed["defaultThinkingLevel"] = level.strip()
+    for section, keys in MANAGED_SECTION_KEYS.items():
+        raw = settings.get(section)
+        if not isinstance(raw, dict):
+            continue
+        selected: dict[str, Any] = {}
+        for key in keys:
+            value = raw.get(key)
+            if key == "enabled" and isinstance(value, bool):
+                selected[key] = value
+            elif key != "enabled":
+                number = _as_int(value)
+                if number is not None and number >= 0:
+                    selected[key] = number
+        if selected:
+            managed[section] = selected
+    return managed
+
+
+def merge_settings(existing: dict[str, Any], managed: dict[str, Any]) -> dict[str, Any]:
+    """Apply managed keys, removing stale managed leaves, preserving the rest.
+
+    The bridge owns the top-level "packages" declaration and users/extensions
+    may own other keys; neither is touched. Unknown leaves under compaction /
+    retry (for example compaction.modelOverrides) are preserved.
+    """
+    merged = dict(existing)
+    for key in MANAGED_SETTINGS_TOP:
+        merged.pop(key, None)
+    for key, value in managed.items():
+        if key in MANAGED_SETTINGS_TOP:
+            merged[key] = value
+    for section, keys in MANAGED_SECTION_KEYS.items():
+        current = merged.get(section)
+        section_value = dict(current) if isinstance(current, dict) else {}
+        for key in keys:
+            section_value.pop(key, None)
+        selected = managed.get(section)
+        if isinstance(selected, dict):
+            section_value.update(selected)
+        if section_value:
+            merged[section] = section_value
+        else:
+            merged.pop(section, None)
+    return merged
+
+
+def load_settings(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"existing {path.name} is unreadable: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"existing {path.name} is not a JSON object")
+    return data
+
+
+def build_mcp(desired: dict[str, Any]) -> dict[str, Any]:
+    model = desired.get("model") if isinstance(desired.get("model"), dict) else {}
+    gateway_origin = _origin(str(model.get("gatewayUrl") or ""))
+    servers: dict[str, Any] = {}
+    raw_servers = desired.get("mcpServers")
+    if not isinstance(raw_servers, list):
+        raw_servers = []
+    for item in raw_servers:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        url = str(item.get("url") or "").strip()
+        if not MCP_NAME.match(name):
+            _warning(f"skipping MCP server with invalid Pi name {name!r}")
+            continue
+        origin = _origin(url)
+        if not origin:
+            _warning(f"skipping MCP server {name!r} without an http(s) url")
+            continue
+        transport = str(item.get("transport") or "").strip().lower()
+        if transport == "sse":
+            _warning(f"skipping MCP server {name!r}: Pi 1.7.0 does not support the legacy sse transport")
+            continue
+        if transport == "stdio":
+            _warning(f"skipping MCP server {name!r}: managed Pi MCP entries carry a url, not a stdio command")
+            continue
+        entry: dict[str, Any] = {"url": url}
+        if transport in {"http", "streamable-http"}:
+            entry["type"] = "http"
+        if gateway_origin and origin == gateway_origin:
+            entry["headers"] = {"Authorization": f"Bearer ${{{GATEWAY_KEY_ENV}}}"}
+        servers[name] = entry
+    return {"$schema": MCP_SCHEMA, "mcpServers": servers}
+
+
+def write_json_atomic(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def render(runtime_config: Path, agent_dir: Path) -> dict[str, Any]:
+    desired = load_runtime_config(runtime_config)
+    models = build_models(desired)
+    managed_settings = build_managed_settings(desired)
+    mcp = build_mcp(desired)
+
+    settings_path = agent_dir / "settings.json"
+    existing_settings = load_settings(settings_path)
+    merged_settings = merge_settings(existing_settings or {}, managed_settings)
+
+    write_json_atomic(agent_dir / "models.json", models)
+    if existing_settings is None:
+        if merged_settings:
+            write_json_atomic(settings_path, merged_settings)
+    elif merged_settings != existing_settings:
+        write_json_atomic(settings_path, merged_settings)
+    write_json_atomic(agent_dir / "mcp.json", mcp)
+
+    model_entry = models["providers"][PROVIDER_ID]["models"][0]
+    print(
+        f"[pi-agent-config] model={model_entry['id']!r} wire={models['providers'][PROVIDER_ID]['api']} "
+        f"contextWindow={model_entry.get('contextWindow', 'default')} maxTokens={model_entry['maxTokens']} "
+        f"managedSettings={sorted(managed_settings)} mcpServers={len(mcp['mcpServers'])}",
+        file=sys.stderr,
+    )
+    return models
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Render Pi agent configuration from runtime.yaml")
+    parser.add_argument("runtime_config", help="controller-projected runtime.yaml")
+    parser.add_argument("agent_dir", help="PI_CODING_AGENT_DIR to materialise")
+    args = parser.parse_args(argv)
+    try:
+        render(Path(args.runtime_config), Path(args.agent_dir))
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(f"[pi-agent-config] ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

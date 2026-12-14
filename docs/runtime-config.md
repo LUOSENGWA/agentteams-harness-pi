@@ -7,15 +7,33 @@ other runtimes or to the controller.
 
 | Key | Consumer | Effect | Timing |
 |---|---|---|---|
-| `desired.model.model` | `scripts/pi-worker-entrypoint.sh` | model id written into `.pi/models.json` and `TEAMHARNESS_PI_MODEL` | container start |
+| `desired.model.model` | `scripts/pi_agent_config.py` | model id written into `.pi/models.json` and `TEAMHARNESS_PI_MODEL` | container start |
 | `desired.model.gatewayUrl` | same | provider `baseUrl` in `.pi/models.json` (with `/v1` appended when absent) | container start |
 | `desired.model.wire` | same | `models.json` `api` family: `openai-completions` (default) or `openai-responses` | container start |
+| `desired.model.input` | same | `models.json` model `input` modalities (controller model catalog) | container start |
+| `desired.model.contextWindow` | same | optional per-worker override of the model context window | container start |
+| `desired.model.catalogContextWindow` | same | catalog-default context window used when no override is set | container start |
+| `desired.model.maxTokens` | same | `models.json` `maxTokens` output budget (default 16384) | container start |
+| `desired.model.reasoning` | same | `models.json` `reasoning` capability flag (default false) | container start |
+| `desired.pi.settings.*` | same | managed `settings.json` keys: `defaultTools`, `defaultThinkingLevel`, `compaction.{enabled,reserveTokens,keepRecentTokens}`, `retry.{enabled,maxRetries,baseDelayMs}` | container start |
+| `desired.mcpServers` | same | `.pi/mcp.json` `mcpServers` (gateway-origin entries get `Authorization: Bearer ${AGENTTEAMS_WORKER_GATEWAY_KEY}`) | container start |
+| `desired.pi.{maxRoomProcesses,idleReapMinutes,turnTimeoutSeconds,mirrorIntervalSeconds}` | `scripts/pi_matrix_bridge.py` | bridge runtime limits | container start |
+| `desired.pi.packageOpTimeoutSeconds` | bridge env `AGENTTEAMS_PI_PACKAGE_OP_TIMEOUT_SECONDS` | package operation timeout | container start |
 | `packagePolicy.allowedSources` | `scripts/pi_matrix_bridge.py` | allowlist for package install/enable sources | next request |
 
 The model id stays a Worker field (`PUT /api/v1/workers/{name}`) in
-AgentTeams; `model.gatewayUrl` is writable through the controller runtime
-config surface (`model.baseUrl`, applies on worker restart) because it is a
-real image-consumed lever.
+AgentTeams; the unified model selector picks the provider/model. The controller
+runtime config surface (`/api/members/{name}/config`) declares the Pi-native
+settings/mcp/model-capability keys above; every write applies on worker
+restart.
+
+`scripts/pi_agent_config.py` is the single materialisation path for all three
+agentDir files. It writes atomic 0600 JSON, preserves the bridge-owned
+`settings.json` `packages` declaration and unknown keys, removes stale managed
+settings keys, and writes the gateway credential only as the environment
+reference `"$AGENTTEAMS_WORKER_GATEWAY_KEY"` (models.json) or
+`"Bearer ${AGENTTEAMS_WORKER_GATEWAY_KEY}"` (mcp.json). It never calls the
+network and never prints credential values.
 
 ## Environment knobs
 

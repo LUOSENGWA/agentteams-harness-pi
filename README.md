@@ -84,10 +84,13 @@ Multi-arch build requires the BuildKit build contexts exposed by the Makefile
   refresh; `pi update` is never run by the entrypoint (F8).
 - `PI_CODING_AGENT_DIR=$WORKER_HOME/.pi` is per-worker, exported by the
   entrypoint (step 10) — deliberately **not** an image ENV (F3).
-- Gateway binding comes from `runtime.yaml` (`desired.model.{gatewayUrl,model,wire}`)
-  projected into `$PI_CODING_AGENT_DIR/models.json` with the fixed
-  `agentteams-gateway` provider and `$ENV` references resolved at request time
-  (F6; design §4.1).
+- The entrypoint renders `runtime.yaml` through one path (`scripts/pi_agent_config.py`)
+  into `$PI_CODING_AGENT_DIR/models.json`, `settings.json` and `mcp.json`. The
+  gateway binding stays the fixed `agentteams-gateway` provider; models.json
+  carries model capability metadata and the literal `$AGENTTEAMS_WORKER_GATEWAY_KEY`
+  credential reference (resolved by Pi at request time, never expanded on disk).
+  settings.json merges the managed Pi 1.7.0 keys while preserving the package
+  declaration; mcp.json is generated from `desired.mcpServers`.
 
 ## Native source binding for Task create (Pi Leader fix, 2026-12-07)
 

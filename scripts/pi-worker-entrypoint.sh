@@ -105,97 +105,15 @@ export PI_CODING_AGENT_DIR="${PI_AGENT_DIR}"
 # F8: never consult pi.dev for the startup version check or model catalog refresh.
 export PI_OFFLINE=1
 
-PI_PROJECTION="$("${TEAMHARNESS_PYTHON}" - "${RUNTIME_CONFIG}" <<PY
-import sys
-from pathlib import Path
-
-sys.path.insert(0, "/opt/agentteams/scripts")
-from runtime_env import _unquote, desired_model
-
-record = Path(sys.argv[1])
-model, gateway = desired_model(record)
-wire = ""
-in_desired = False
-in_model = False
-for raw in record.read_text(encoding="utf-8").splitlines():
-    if raw == "desired:":
-        in_desired, in_model = True, False
-        continue
-    if in_desired and raw and not raw.startswith(" "):
-        break
-    if not in_desired:
-        continue
-    if raw == "  model:":
-        in_model = True
-        continue
-    if in_model and raw.startswith("  ") and not raw.startswith("    "):
-        in_model = False
-    if not in_model or not raw.startswith("    "):
-        continue
-    key, separator, value = raw.strip().partition(":")
-    if separator and key == "wire":
-        wire = _unquote(value)
-print(model)
-print(gateway)
-print(wire)
-PY
-)"
-PI_PROJECTED_MODEL="$(printf "%s\n" "${PI_PROJECTION}" | sed -n 1p)"
-PI_GATEWAY_URL="$(printf "%s\n" "${PI_PROJECTION}" | sed -n 2p)"
-PI_MODEL_WIRE="$(printf "%s\n" "${PI_PROJECTION}" | sed -n 3p)"
-
-# The OpenAI SDK appends "/chat/completions" to models.json baseUrl, while the
-# AgentTeams gateway convention is a bare host:port AIGatewayURL that consumers
-# extend with "/v1" (the controller generator.go does this for the other
-# runtimes' models.json). Normalize here so the pi provider base URL hits the
-# OpenAI-compatible route (2026-12-03 roundtrip failure: bare URL produced
-# POST /chat/completions on a gateway that only serves /v1/*).
-case "${PI_GATEWAY_URL}" in
-    */v1) : ;;
-    *) PI_GATEWAY_URL="${PI_GATEWAY_URL%/}/v1" ;;
-esac
-
-# Gateway environment for the models.json $ENV references (design §4 step 10; the
-# process environment must be in place because Pi interpolates $NAME refs at
-# request time, all-or-nothing). Normalizing the two-choice credential into
-# AGENTTEAMS_WORKER_GATEWAY_KEY mirrors the DSH DEEPSEEK_API_KEY normalization so the
-# template reference always resolves.
-export AGENTTEAMS_GATEWAY_URL="${PI_GATEWAY_URL}"
+# v8: one renderer materialises the controller projection into models.json,
+# settings.json (merging the bridge-owned packages declaration) and mcp.json.
+# It writes the gateway key as the literal "$AGENTTEAMS_WORKER_GATEWAY_KEY"
+# environment reference instead of expanding it into the file, and normalizes
+# the gateway base URL to the OpenAI-compatible /v1 route in one place.
+# The credential must be present in the process environment because Pi
+# resolves $NAME references at request time (all-or-nothing).
 export AGENTTEAMS_WORKER_GATEWAY_KEY="${PI_GATEWAY_KEY}"
-
-# Wire -> models.json api (design §7 point 3: models.json v1 uses the first two wires;
-# anything else falls back to the D2 default).
-PI_MODEL_API="${PI_MODEL_WIRE:-openai-completions}"
-case "${PI_MODEL_API}" in
-    openai-completions|openai-responses) ;;
-    *) PI_MODEL_API="openai-completions" ;;
-esac
-
-# models.json (design §4.1 template; the top-level "providers" key is REQUIRED — Pi
-# 1.7.0 refuses to start without it). Note: design §4 step 10 also mentions a
-# settings.json (defaultProjectTrust), but design §6 closes it: under constant
-# --no-approve there is no consumption scenario, so v1 ships no settings.json.
-cat > "${PI_AGENT_DIR}/models.json" <<MODELS_EOF
-{
-  "\$schema": "https://pi.dev/schemas/models.schema.json",
-  "providers": {
-    "agentteams-gateway": {
-      "api": "${PI_MODEL_API}",
-      "baseUrl": "$AGENTTEAMS_GATEWAY_URL",
-      "apiKey": "$AGENTTEAMS_WORKER_GATEWAY_KEY",
-      "models": [
-        {
-          "id": "${PI_PROJECTED_MODEL}",
-          "name": "AgentTeams Gateway Model",
-          "input": ["text"],
-          "reasoning": false,
-          "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
-        }
-      ]
-    }
-  }
-}
-MODELS_EOF
+"${TEAMHARNESS_PYTHON}" /opt/agentteams/scripts/pi_agent_config.py "${RUNTIME_CONFIG}" "${PI_AGENT_DIR}"
 
 # Step 11 (design §4 step 11, DSH shape): resolve the model name for the room process
 # --model flag; the runtime.yaml projection wins, fallback keeps the DSH default face.

@@ -44,8 +44,11 @@ entrypoint step 10). The manifest key is `"pi": { "extensions": ["./extension.js
 - Tool gating is path-checked on `write`/`edit` only. Bash command content is
   **not** parsed (G6/v2), and symlink targets are not resolved (documented
   boundary).
-- No `settings.json` in v1: with constant `--no-approve` (D8) there is no
-  `defaultProjectTrust` consumption scenario (design §6).
+- `--no-approve` only disables project-local trust/resources; the user-level
+  `$PI_CODING_AGENT_DIR/settings.json` and `mcp.json` are still consumed. The
+  entrypoint materialises the managed settings/mcp surfaces (v8) through
+  `scripts/pi_agent_config.py` while preserving the bridge-owned `packages`
+  declaration.
 
 ## Development
 
