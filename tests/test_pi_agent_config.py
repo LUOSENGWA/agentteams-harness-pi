@@ -10,6 +10,8 @@ a ${ENV} bearer header on the gateway origin.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -236,13 +238,40 @@ desired:
         second = {name: (self.agent_dir / name).read_bytes() for name in ("models.json", "settings.json", "mcp.json")}
         self.assertEqual(first, second)
 
-    def test_existing_malformed_settings_fails_loudly(self) -> None:
+    def test_existing_malformed_settings_is_preserved_and_regenerated(self) -> None:
         (self.agent_dir / "settings.json").write_text("{not json", encoding="utf-8")
         self.runtime.write_text(RUNTIME, encoding="utf-8")
-        rc = renderer.main([str(self.runtime), str(self.agent_dir)])
-        self.assertEqual(rc, 1)
-        # Existing settings were not overwritten.
-        self.assertEqual((self.agent_dir / "settings.json").read_text(encoding="utf-8"), "{not json")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc = renderer.main([str(self.runtime), str(self.agent_dir)])
+        self.assertEqual(rc, 0)
+        # The unreadable bytes are preserved for recovery, not overwritten.
+        backup = self.agent_dir / "settings.json.invalid"
+        self.assertEqual(backup.read_text(encoding="utf-8"), "{not json")
+        self.assertIn("preserved it at settings.json.invalid", stderr.getvalue())
+        # The renderer still produces a valid managed settings file.
+        settings = self.read_json("settings.json")
+        self.assertEqual(settings["defaultTools"], ["read", "+codemode"])
+        self.assertEqual(settings["defaultThinkingLevel"], "high")
+        self.assertNotIn("packages", settings)
+        # A later render does not quarantine the now-valid file again.
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                renderer.main([str(self.runtime), str(self.agent_dir)]), 0
+            )
+        self.assertFalse((self.agent_dir / "settings.json.invalid.1").exists())
+
+    def test_existing_non_object_settings_is_quarantined(self) -> None:
+        (self.agent_dir / "settings.json").write_text("[]", encoding="utf-8")
+        self.runtime.write_text(RUNTIME, encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            rc = renderer.main([str(self.runtime), str(self.agent_dir)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            (self.agent_dir / "settings.json.invalid").read_text(encoding="utf-8"),
+            "[]",
+        )
+        self.assertIsInstance(self.read_json("settings.json"), dict)
 
 
 if __name__ == "__main__":

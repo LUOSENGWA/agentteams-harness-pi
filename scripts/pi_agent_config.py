@@ -211,6 +211,17 @@ def load_settings(path: Path) -> dict[str, Any] | None:
     return data
 
 
+def _quarantine_settings(path: Path) -> Path:
+    """Move an unreadable settings.json aside so it can be recovered by hand."""
+    candidate = path.with_name(path.name + ".invalid")
+    suffix = 1
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}.invalid.{suffix}")
+        suffix += 1
+    os.replace(path, candidate)
+    return candidate
+
+
 def build_mcp(desired: dict[str, Any]) -> dict[str, Any]:
     model = desired.get("model") if isinstance(desired.get("model"), dict) else {}
     gateway_origin = _origin(str(model.get("gatewayUrl") or ""))
@@ -270,7 +281,22 @@ def render(runtime_config: Path, agent_dir: Path) -> dict[str, Any]:
     mcp = build_mcp(desired)
 
     settings_path = agent_dir / "settings.json"
-    existing_settings = load_settings(settings_path)
+    try:
+        existing_settings = load_settings(settings_path)
+    except ValueError as exc:
+        # A corrupt settings.json is worker state, not a reason to abort the
+        # whole start. Preserve the bytes for recovery and regenerate from the
+        # controller projection instead of leaving a raw traceback in the log.
+        try:
+            backup = _quarantine_settings(settings_path)
+        except OSError as backup_exc:
+            raise ValueError(
+                f"{exc}; could not preserve it for recovery: {backup_exc}"
+            ) from exc
+        _warning(
+            f"{exc}; preserved it at {backup.name} and regenerated settings.json"
+        )
+        existing_settings = None
     merged_settings = merge_settings(existing_settings or {}, managed_settings)
 
     write_json_atomic(agent_dir / "models.json", models)

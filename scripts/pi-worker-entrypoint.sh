@@ -100,7 +100,11 @@ mv -f "${RUNTIME_DOWNLOAD}" "${RUNTIME_CONFIG}"
 # Step 10 [Pi] (design §4 step 10 + §4.1): prepare the per-worker agentDir
 # ($PI_CODING_AGENT_DIR) from the template baked at build time (extensions/
 # teamharness-pi) plus a models.json bound to the AgentTeams gateway provider.
-cp -a /opt/agentteams/pi-template/. "${PI_AGENT_DIR}/"
+# Seed only missing files from the image template: settings.json, extensions/
+# and packages are worker/controller state (package installs go through the
+# bridge API) and must survive a restart. A blanket copy reverts them to the
+# image baseline on every start.
+cp -an /opt/agentteams/pi-template/. "${PI_AGENT_DIR}/"
 export PI_CODING_AGENT_DIR="${PI_AGENT_DIR}"
 # F8: never consult pi.dev for the startup version check or model catalog refresh.
 export PI_OFFLINE=1
