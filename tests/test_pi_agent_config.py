@@ -2,16 +2,17 @@
 
 The renderer is the single entrypoint-side path that turns the controller
 runtime.yaml projection into models.json, settings.json and mcp.json. These
-tests pin the three properties the audit called out: models.json carries the
-gateway key only as an environment reference, settings.json merges managed
-keys while preserving packages/unknown keys, and mcp.json is generated from
-desired.mcpServers with a ${ENV} bearer header on the gateway origin.
+tests pin three properties: models.json carries the gateway key only as an
+environment reference, settings.json merges managed keys while preserving
+packages/unknown keys, and mcp.json is generated from desired.mcpServers with
+a ${ENV} bearer header on the gateway origin.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -61,6 +62,7 @@ desired:
 class RendererTest(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.agent_dir = self.root / "agent"
         self.agent_dir.mkdir()
         self.runtime = self.root / "runtime.yaml"
@@ -200,6 +202,31 @@ desired:
 """
         self.render(runtime)
         self.assertEqual(self.read_json("mcp.json")["mcpServers"], {})
+
+    def test_mcp_json_skips_malformed_port_without_failing_startup(self) -> None:
+        # The controller only checks that an MCP url is non-empty, so a bad
+        # port reaches this renderer. It must drop the broken server (as any
+        # other invalid url) rather than abort the whole worker startup.
+        runtime = """desired:
+  model:
+    model: qwen-test
+    gatewayUrl: http://gateway.example:8080
+  mcpServers:
+  - name: nonnumeric
+    url: http://mcp.example.com:bad/mcp
+  - name: outofrange
+    url: https://mcp.example.com:99999/mcp
+  - name: good
+    url: https://mcp.example.com:8443/mcp
+"""
+        self.render(runtime)
+        self.assertEqual(set(self.read_json("mcp.json")["mcpServers"]), {"good"})
+        # The rest of the agentDir is still rendered, not aborted.
+        self.assertTrue((self.agent_dir / "models.json").exists())
+        self.assertEqual(
+            self.read_json("models.json")["providers"]["agentteams-gateway"]["baseUrl"],
+            "http://gateway.example:8080/v1",
+        )
 
     def test_render_is_idempotent(self) -> None:
         (self.agent_dir / "settings.json").write_text(json.dumps({"packages": ["npm:x"]}), encoding="utf-8")

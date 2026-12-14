@@ -82,14 +82,18 @@ def normalize_gateway_url(raw: str) -> str:
 def _origin(raw: str) -> str:
     try:
         parts = urlsplit(raw.strip())
+        hostname = parts.hostname
+        # .port parses and range-checks the port; malformed ports such as
+        # "host:bad" or "host:99999" raise ValueError here. Treat them like
+        # any other unparseable URL instead of aborting the whole renderer.
+        port = parts.port
     except ValueError:
         return ""
-    if parts.scheme not in {"http", "https"} or not parts.hostname:
+    if parts.scheme not in {"http", "https"} or not hostname:
         return ""
-    port = parts.port
     if port is None:
         port = 443 if parts.scheme == "https" else 80
-    return f"{parts.scheme}://{parts.hostname.lower()}:{port}"
+    return f"{parts.scheme}://{hostname.lower()}:{port}"
 
 
 def build_models(desired: dict[str, Any]) -> dict[str, Any]:
