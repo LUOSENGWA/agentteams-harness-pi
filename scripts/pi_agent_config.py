@@ -20,6 +20,7 @@ download and before the Matrix bridge starts.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import re
@@ -38,10 +39,27 @@ MCP_SCHEMA = "https://pi.dev/schemas/mcp.schema.json"
 DEFAULT_MAX_TOKENS = 16384
 THINKING_LEVELS = {"off", "minimal", "low", "medium", "high", "xhigh", "max"}
 MCP_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
-MANAGED_SETTINGS_TOP = ("defaultTools", "defaultThinkingLevel")
-MANAGED_SECTION_KEYS = {
-    "compaction": ("enabled", "reserveTokens", "keepRecentTokens"),
-    "retry": ("enabled", "maxRetries", "baseDelayMs"),
+# Managed settings paths (dot = nested settings.json key). Only the
+# headless-consumed Pi 1.7 settings are managed; unknown leaves (for example
+# compaction.modelOverrides) are preserved by merge_settings.
+MANAGED_SETTINGS_PATHS = {
+    "defaultTools": "tools",
+    "defaultThinkingLevel": "thinking",
+    "enableSkillCommands": "bool",
+    "steeringMode": ("enum", {"all", "one-at-a-time"}),
+    "followUpMode": ("enum", {"all", "one-at-a-time"}),
+    "compaction.enabled": "bool",
+    "compaction.reserveTokens": "int",
+    "compaction.keepRecentTokens": "int",
+    "retry.enabled": "bool",
+    "retry.maxRetries": "int",
+    "retry.baseDelayMs": "int",
+    "retry.maxAgentDelayMs": "int",
+    "retry.provider.maxRetryDelayMs": "int",
+    "branchSummary.reserveTokens": "int",
+    "branchSummary.skipPrompt": "bool",
+    "codemode.mode": ("enum", {"on", "only"}),
+    "codemode.inlineBudget": "int",
 }
 
 
@@ -141,33 +159,79 @@ def build_models(desired: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _get_path(root: dict[str, Any], path: str) -> Any:
+    cur: Any = root
+    for seg in path.split("."):
+        if not isinstance(cur, dict):
+            return None
+        cur = cur.get(seg)
+    return cur
+
+
+def _set_path(root: dict[str, Any], path: str, value: Any) -> None:
+    segs = path.split(".")
+    cur = root
+    for seg in segs[:-1]:
+        child = cur.get(seg)
+        if not isinstance(child, dict):
+            child = {}
+            cur[seg] = child
+        cur = child
+    cur[segs[-1]] = value
+
+
+def _delete_path(root: dict[str, Any], path: str) -> None:
+    segs = path.split(".")
+    stack: list[tuple[dict[str, Any], str]] = []
+    cur: Any = root
+    for seg in segs[:-1]:
+        if not isinstance(cur, dict) or seg not in cur:
+            return
+        stack.append((cur, seg))
+        cur = cur[seg]
+    if isinstance(cur, dict):
+        cur.pop(segs[-1], None)
+    # prune now-empty parent objects (section containers), never non-empty ones
+    for parent, seg in reversed(stack):
+        child = parent.get(seg)
+        if isinstance(child, dict) and not child:
+            parent.pop(seg, None)
+
+
 def build_managed_settings(desired: dict[str, Any]) -> dict[str, Any]:
     """Select the managed settings.json subset from desired.pi.settings."""
     pi = desired.get("pi") if isinstance(desired.get("pi"), dict) else {}
     settings = pi.get("settings") if isinstance(pi.get("settings"), dict) else {}
     managed: dict[str, Any] = {}
-    tools = settings.get("defaultTools")
-    if isinstance(tools, list):
-        names = [item.strip() for item in tools if isinstance(item, str) and item.strip()]
-        managed["defaultTools"] = names
-    level = settings.get("defaultThinkingLevel")
-    if isinstance(level, str) and level.strip() in THINKING_LEVELS:
-        managed["defaultThinkingLevel"] = level.strip()
-    for section, keys in MANAGED_SECTION_KEYS.items():
-        raw = settings.get(section)
-        if not isinstance(raw, dict):
+    for path, spec in MANAGED_SETTINGS_PATHS.items():
+        value = _get_path(settings, path)
+        kind = spec if isinstance(spec, str) else spec[0]
+        if kind == "tools":
+            if not isinstance(value, list):
+                continue
+            names = [item.strip() for item in value if isinstance(item, str) and item.strip()]
+            managed_path = names
+        elif kind == "thinking":
+            if not isinstance(value, str) or value.strip() not in THINKING_LEVELS:
+                continue
+            managed_path = value.strip()
+        elif kind == "bool":
+            if not isinstance(value, bool):
+                continue
+            managed_path = value
+        elif kind == "int":
+            number = _as_int(value)
+            if number is None or number < 0:
+                continue
+            managed_path = number
+        elif kind == "enum":
+            allowed = spec[1] if not isinstance(spec, str) else set()
+            if not isinstance(value, str) or value not in allowed:
+                continue
+            managed_path = value
+        else:
             continue
-        selected: dict[str, Any] = {}
-        for key in keys:
-            value = raw.get(key)
-            if key == "enabled" and isinstance(value, bool):
-                selected[key] = value
-            elif key != "enabled":
-                number = _as_int(value)
-                if number is not None and number >= 0:
-                    selected[key] = number
-        if selected:
-            managed[section] = selected
+        _set_path(managed, path, managed_path)
     return managed
 
 
@@ -175,29 +239,17 @@ def merge_settings(existing: dict[str, Any], managed: dict[str, Any]) -> dict[st
     """Apply managed keys, removing stale managed leaves, preserving the rest.
 
     The bridge owns the top-level "packages" declaration and users/extensions
-    may own other keys; neither is touched. Unknown leaves under compaction /
-    retry (for example compaction.modelOverrides) are preserved.
+    may own other keys; neither is touched. Unknown leaves under managed
+    sections (for example compaction.modelOverrides) are preserved.
     """
-    merged = dict(existing)
-    for key in MANAGED_SETTINGS_TOP:
-        merged.pop(key, None)
-    for key, value in managed.items():
-        if key in MANAGED_SETTINGS_TOP:
-            merged[key] = value
-    for section, keys in MANAGED_SECTION_KEYS.items():
-        current = merged.get(section)
-        section_value = dict(current) if isinstance(current, dict) else {}
-        for key in keys:
-            section_value.pop(key, None)
-        selected = managed.get(section)
-        if isinstance(selected, dict):
-            section_value.update(selected)
-        if section_value:
-            merged[section] = section_value
-        else:
-            merged.pop(section, None)
+    merged = copy.deepcopy(existing)
+    for path in MANAGED_SETTINGS_PATHS:
+        _delete_path(merged, path)
+    for path in MANAGED_SETTINGS_PATHS:
+        value = _get_path(managed, path)
+        if value is not None:
+            _set_path(merged, path, copy.deepcopy(value))
     return merged
-
 
 def load_settings(path: Path) -> dict[str, Any] | None:
     if not path.exists():
