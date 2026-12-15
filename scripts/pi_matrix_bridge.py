@@ -41,6 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import pi_agent_config
 from bridge_state import BridgeState
 from matrix_channel import (
     MatrixClient,
@@ -48,6 +49,7 @@ from matrix_channel import (
     visible_matrix_user_ids,
 )
 from pi_rpc_client import PiRpcError, PiRpcProcess, complete_jsonl_prefix, sanitize_session_id
+from runtime_env import desired_model
 
 STOP = threading.Event()
 # design section 8.1: one global gate serializing package operations against
@@ -349,6 +351,14 @@ class PiProcessPool:
         self._max = max_processes
         self._rooms: dict[str, RoomProcess] = {}
         self._lock = threading.Lock()
+
+    def update_model(self, model_id: str, provider: str | None = None) -> None:
+        """Apply a controller-refreshed model to future room processes."""
+        with self._lock:
+            if model_id:
+                self._model_id = model_id
+            if provider:
+                self._provider = provider
 
     @property
     def rooms(self) -> dict[str, RoomProcess]:
@@ -1235,6 +1245,35 @@ class PiWorkerBridge:
     def uplink_sessions(self) -> None:
         mirror_sessions(self.worker_name, self.pi_agent_dir, self.workspace.parent)
 
+    def apply_runtime_config(self) -> None:
+        """Re-render models/settings/mcp and recycle idle room processes.
+
+        The entrypoint renders once at container start; this is the hot path
+        for a controller runtime.yaml update. Active turns keep their current
+        process; idle processes are reaped and the next turn spawns with the
+        new materialised files. Runtime limits (maxRoomProcesses etc.) still
+        require a container restart because the bridge reads them at start.
+        """
+        try:
+            pi_agent_config.render(self.runtime_path, self.pi_agent_dir)
+            model_id, _ = desired_model(self.runtime_path)
+            if model_id:
+                self.pool.update_model(model_id)
+            reaped = self.pool.reap_idle(0.0)
+            print(
+                f"[agentteams-pi-worker] runtime config applied model={model_id or 'unknown'} reaped_idle={len(reaped)}",
+                flush=True,
+            )
+            trace_event("runtime.config.applied", model=model_id, reaped=len(reaped))
+        except Exception as error:  # noqa: BLE001 - a malformed projection must not kill the bridge
+            print(
+                f"[agentteams-pi-worker] runtime config apply failed: {type(error).__name__}: {error}",
+                flush=True,
+            )
+            trace_event("runtime.config.apply_failed", error_type=type(error).__name__, error=str(error)[:1024])
+
+
+
     def run(self, since: str | None) -> int:
         max_attempts = max(1, int(os.getenv("AGENTTEAMS_MATRIX_EVENT_MAX_ATTEMPTS", "3")))
         retry_base_seconds = max(1, int(os.getenv("AGENTTEAMS_MATRIX_RETRY_BASE_SECONDS", "2")))
@@ -1248,6 +1287,7 @@ class PiWorkerBridge:
                     self.agent_user_ids = runtime_agent_user_ids(self.runtime_path)
                     if not self.room_types:
                         raise RuntimeError("updated runtime.yaml contains no personalRoomId or teamRoomId")
+                    self.apply_runtime_config()
                     print("[agentteams-pi-worker] runtime config refreshed", flush=True)
                 payload = initial if initial is not None else self.client.sync(since, 30_000)
                 initial = None
