@@ -181,6 +181,42 @@ desired:
         external = mcp["mcpServers"]["external"]
         self.assertEqual(external, {"url": "https://mcp.example.com/mcp"})
 
+    def test_mcp_json_forwards_controller_supplied_headers(self) -> None:
+        runtime = """desired:
+  model:
+    model: qwen-test
+    gatewayUrl: http://gateway.example:8080
+  mcpServers:
+  - name: reme
+    url: http://service.example:18080/internal/v1/reme/agent-a/mcp
+    transport: http
+    headers:
+      Authorization: Bearer tok-123
+      X-Custom: v1
+  - name: docs
+    url: http://gateway.example:8080/mcp
+    headers:
+      Authorization: Bearer custom-token
+  - name: broken
+    url: https://mcp.example.com/mcp
+    headers:
+      "bad:name": x
+"""
+        self.render(runtime)
+        mcp = self.read_json("mcp.json")
+        reme = mcp["mcpServers"]["reme"]
+        self.assertEqual(reme["url"], "http://service.example:18080/internal/v1/reme/agent-a/mcp")
+        self.assertEqual(reme["type"], "http")
+        self.assertEqual(reme["headers"], {"Authorization": "Bearer tok-123", "X-Custom": "v1"})
+        # An explicit Authorization on the gateway origin wins over the
+        # automatic gateway-key reference.
+        self.assertEqual(
+            mcp["mcpServers"]["docs"]["headers"],
+            {"Authorization": "Bearer custom-token"},
+        )
+        # A header with an invalid name is dropped without failing startup.
+        self.assertNotIn("headers", mcp["mcpServers"]["broken"])
+
     def test_mcp_json_skips_invalid_entries_and_clears_when_empty(self) -> None:
         runtime = """desired:
   model:

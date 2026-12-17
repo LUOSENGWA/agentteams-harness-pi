@@ -303,10 +303,30 @@ def build_mcp(desired: dict[str, Any]) -> dict[str, Any]:
         entry: dict[str, Any] = {"url": url}
         if transport in {"http", "streamable-http"}:
             entry["type"] = "http"
-        if gateway_origin and origin == gateway_origin:
-            entry["headers"] = {"Authorization": f"Bearer ${{{GATEWAY_KEY_ENV}}}"}
+        headers = _mcp_headers(item.get("headers"))
+        if gateway_origin and origin == gateway_origin and "Authorization" not in headers:
+            headers["Authorization"] = f"Bearer ${{{GATEWAY_KEY_ENV}}}"
+        if headers:
+            entry["headers"] = headers
         servers[name] = entry
     return {"$schema": MCP_SCHEMA, "mcpServers": servers}
+
+
+def _mcp_headers(value: Any) -> dict[str, str]:
+    """Controller-supplied MCP headers (for example a bearer token for a
+    gateway-fronted endpoint). Invalid names or values are skipped so one bad
+    header cannot abort the whole worker startup."""
+    if not isinstance(value, dict):
+        return {}
+    headers: dict[str, str] = {}
+    for key, raw in value.items():
+        name = str(key).strip()
+        text = raw.strip() if isinstance(raw, str) else ""
+        if not name or not text or any(ch in name for ch in "\r\n:") or any(ch in text for ch in "\r\n"):
+            _warning(f"skipping invalid MCP header {name!r}")
+            continue
+        headers[name] = text
+    return headers
 
 
 def write_json_atomic(path: Path, data: Any) -> None:
