@@ -315,6 +315,11 @@ export default function (pi) {
         env[name] = value.startsWith("!") ? "$!" + value.slice(1) : value;
       }
     }
+    // ATHP-MEMORY D2: expose the platform memory tools to Pi workers. The
+    // TeamHarness MCP server still gates them behind this capability flag;
+    // the controller URL, worker name and token file come from the same
+    // AGENTTEAMS_* env passthrough.
+    env.AGENTTEAMS_MEMORY_TOOLS = "1";
     pi.registerMcpServer("teamharness", {
       type: "stdio",
       command: process.env.TEAMHARNESS_PYTHON || "/opt/venv/agentteams/bin/python3",
