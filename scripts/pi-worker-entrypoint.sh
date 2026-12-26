@@ -177,6 +177,13 @@ if [ "${AGENTTEAMS_PI_FILESYNC:-true}" != "false" ] && [ -n "${AGENTTEAMS_STORAG
                     mc cp --quiet "${REMOTE_WORKER}/${governance_file}" "${TEAMHARNESS_WORKSPACE}/${governance_file}" >/dev/null 2>&1 || true
                 fi
             done
+            # Fail-open governance audit marker: writes/prints only on a state
+            # change (see shared/lib/governance_status.py); stderr stays visible.
+            python3 /opt/agentteams/scripts/lib/governance_status.py \
+                --workspace "${TEAMHARNESS_WORKSPACE}" \
+                --status-file "${WORKER_HOME}/runtime/governance-status.json" \
+                --remote "${REMOTE_WORKER}" \
+                --runtime pi --worker "${WORKER_NAME}" >/dev/null || true
             sleep "${AGENTTEAMS_PI_FILESYNC_INTERVAL_SEC:-5}"
         done
     ) &
