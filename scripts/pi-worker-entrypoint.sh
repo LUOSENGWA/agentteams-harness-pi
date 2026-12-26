@@ -163,6 +163,12 @@ fi
 # governance files S3 -> workspace when missing. Best-effort; the MCP filesync
 # tool stays the on-demand path for shared/.
 if [ "${AGENTTEAMS_PI_FILESYNC:-true}" != "false" ] && [ -n "${AGENTTEAMS_STORAGE_PREFIX:-}" ]; then
+    # Restore on a fresh volume only: an existing workspace stays
+    # local-authoritative, so a recreated worker gets its files back without
+    # overwriting anything that survived the restart.
+    if [ -z "$(find "${TEAMHARNESS_WORKSPACE}" -type f -print -quit 2>/dev/null)" ]; then
+        mc mirror --overwrite --quiet "${REMOTE_WORKER}/workspace/" "${TEAMHARNESS_WORKSPACE}/" >/dev/null 2>&1 || true
+    fi
     (
         while true; do
             mc mirror --overwrite --quiet "${TEAMHARNESS_WORKSPACE}/" "${REMOTE_WORKER}/workspace/" >/dev/null 2>&1 || true
