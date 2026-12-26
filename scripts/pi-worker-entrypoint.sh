@@ -159,6 +159,23 @@ if [ -n "${AGENTTEAMS_STORAGE_PREFIX:-}" ]; then
     python3 /opt/agentteams/scripts/lib/harness_health.py --runtime pi --member "${AGENTTEAMS_WORKER_NAME}" --parent "$$" &
 fi
 
+# FileSync equivalent (T-54): worker workspace -> S3 (local authoritative) and
+# governance files S3 -> workspace when missing. Best-effort; the MCP filesync
+# tool stays the on-demand path for shared/.
+if [ "${AGENTTEAMS_PI_FILESYNC:-true}" != "false" ] && [ -n "${AGENTTEAMS_STORAGE_PREFIX:-}" ]; then
+    (
+        while true; do
+            mc mirror --overwrite --quiet "${TEAMHARNESS_WORKSPACE}/" "${REMOTE_WORKER}/workspace/" >/dev/null 2>&1 || true
+            for governance_file in SOUL.md AGENTS.md HEARTBEAT.md; do
+                if [ ! -f "${TEAMHARNESS_WORKSPACE}/${governance_file}" ]; then
+                    mc cp --quiet "${REMOTE_WORKER}/${governance_file}" "${TEAMHARNESS_WORKSPACE}/${governance_file}" >/dev/null 2>&1 || true
+                fi
+            done
+            sleep "${AGENTTEAMS_PI_FILESYNC_INTERVAL_SEC:-5}"
+        done
+    ) &
+fi
+
 # Step 15 (design §4 step 15): hand over to the Matrix bridge (W4 implemented:
 # legacy DSH-shaped loop + per-room Pi RPC process pool, design §5).
 # Python puts the script directory first on sys.path, so the bridge's sibling
